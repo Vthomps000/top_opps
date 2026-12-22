@@ -1,0 +1,13 @@
+# keys: never commit these
+.env
+.env.*
+*.pem
+*.key
+
+# downloads, saved models and generated reports
+cache/
+*.pkl
+*.csv
+*.pdf
+*_result.json
+__pycache__/

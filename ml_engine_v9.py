@@ -1,0 +1,1413 @@
+"""ML 9: every metric from the scanner report that has real history on Alpaca, 2019 to today.   python ml_engine_v9.py
+
+One self-contained file. Needs only your Alpaca keys (environment or .env in this folder).
+    python ml_engine_v9.py             train, test and save forecasts for the scanner (first run downloads a lot, then it is saved)
+    python ml_engine_v9.py --stock     stock part only (faster; enough for the daily refresh)
+    python ml_engine_v9.py --retest    repeat the weekly accuracy test now
+    python ml_engine_v9.py --record    save today's live-only metrics (open interest, depth, real spreads, Greeks) for future training
+
+PART A, stock model, 2019 to today, about 140 tickers: how far and which way each stock moves over 1 to 20 trading days.
+PART B, contract model: which options do better after costs. Alpaca's option history starts in 2024, so Part B starts there
+        and gets the 2019-to-today learning through Part A's forecasts.
+Tickers with under 300 trading days of history are UNTRACKED: not trained on and not forecast.
+Every accuracy figure comes from later dates the model had not seen.
+"""
+import hashlib, json, math, os, pickle, re, sys, time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import numpy as np
+import pandas as pd
+import requests
+from sklearn.ensemble import HistGradientBoostingClassifier, HistGradientBoostingRegressor
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import LinearRegression, LogisticRegression, Ridge
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+
+# ================================ SETTINGS ================================
+START = "2019-01-01"         # first training date
+MIN_DAYS = 300               # under this many trading days a ticker is UNTRACKED
+budget_cap = 280.00
+min_contract_price = 0.70
+min_stock_price = 15.00
+option_filter = "ALL"        # "ALL", "CALL" or "PUT"
+min_dte = 7
+max_dte = 45
+USE_NEWS = True              # Alpaca (Benzinga) headlines scored with VADER, plus earnings dates found in them
+USE_OPTION_TRADES = True     # unusual option activity (sweeps, blocks) from past option trades: the largest download
+# ================================ TEST RULES (do not tune after seeing results) ======================
+WARMUP = "2018-06-01"        # extra history so 50- and 63-day signals are ready on the first training date
+HORIZON = 5
+HOLDS = (1, 2, 5, 10, 20)
+FIRST_TEST = 500
+TEST_BLOCK = 252
+RETEST_DAYS = 7
+SPREAD = 0.06
+FEES = 1.30
+CHEAPEST = 0.20
+MIN_VOLUME = 50
+FIRST = "2024-02-05"         # start of Alpaca's option history
+RANGES = {"7-15 days": (7, 15), "16-30 days": (16, 30), "31-45 days": (31, 45)}
+PLANS = {
+    "half time": (0.5, None, None),
+    "half time, 50% stop": (0.5, None, 0.5),
+    "half time, +50% target": (0.5, 1.5, None),
+    "half time, +100% target, 50% stop": (0.5, 2.0, 0.5),
+    "until day before expiration": (1.0, None, None),
+}
+FIRST_TRAIN_WEEKS, BLOCK_WEEKS, TOP, SEEDS = 45, 13, 0.20, 3
+RATE = 0.042
+ET = ZoneInfo("America/New_York")
+CACHE = Path("cache")
+STORE, STORE9, LOG = CACHE / "bt8", CACHE / "ml9", CACHE / "live_log"
+MODEL_FILE, OOF_FILE, WANTED = CACHE / "ml_v9.pkl", CACHE / "ml_v9_past_forecasts.pkl", CACHE / "ml_v7_wanted.json"
+CORE = ("SPY QQQ IWM DIA GLD SLV TLT HYG XLF XLE XLK XLV SMH SOXX SOXL TQQQ SQQQ KRE EEM FXI "
+        "AAPL MSFT NVDA AMZN META GOOGL GOOG TSLA AVGO AMD INTC MU ORCL CRM ADBE NFLX QCOM TXN AMAT LRCX MRVL TSM ASML ARM SMCI "
+        "PLTR COIN MSTR HOOD SOFI UBER ABNB SHOP SNOW CRWD PANW NET DDOG RBLX DKNG ROKU PYPL SQ AFRM "
+        "JPM BAC WFC C GS MS SCHW V MA AXP BRK.B KO PEP PG WMT COST TGT HD LOW NKE SBUX MCD CMG DIS "
+        "PFE MRK LLY ABBV JNJ UNH BMY GILD CVS XOM CVX OXY SLB COP F GM BA CAT GE DE LMT RTX DAL UAL AAL CCL "
+        "T VZ CSCO IBM BABA JD PDD NIO RIVN FCX NEM CLF X AA").split()
+# tickers used for the option test
+TICKERS = ("SPY QQQ IWM AAPL MSFT NVDA AMZN META GOOGL TSLA AMD INTC MU PLTR COIN MSTR HOOD SOFI UBER NFLX "
+           "BAC JPM XLF GLD TLT SMH TQQQ DIS BA F PFE KO XOM CMG ORCL AVGO").split()
+
+
+# ================================================================ data access
+class Unavailable(RuntimeError):
+    """This account or endpoint cannot supply this data."""
+
+
+def load_env():
+    for p in (Path(".env"), Path(globals().get("__file__", ".")).resolve().parent / ".env"):
+        if p.is_file():
+            for ln in p.read_text(encoding="utf-8").splitlines():
+                if "=" in ln and not ln.strip().startswith("#"):
+                    k, v = ln.replace("export ", "", 1).split("=", 1)
+                    os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+
+
+def get(path, params, base="https://data.alpaca.markets"):
+    hdr = {"APCA-API-KEY-ID": os.environ.get("ALPACA_API_KEY", ""), "APCA-API-SECRET-KEY": os.environ.get("ALPACA_SECRET_KEY", "")}
+    for i in range(7):
+        try:
+            r = requests.get(base + path, params=params, headers=hdr, timeout=60)
+        except requests.RequestException:
+            time.sleep(2 ** i)
+            continue
+        if r.status_code == 200:
+            return r.json()
+        if r.status_code == 401:
+            raise SystemExit("Alpaca rejected your keys (401). Set ALPACA_API_KEY and ALPACA_SECRET_KEY in this terminal, or in a .env file in this folder, then run again.")
+        if r.status_code not in (429, 500, 502, 503, 504):
+            raise Unavailable(f"HTTP {r.status_code} for {path}: {r.text[:160]}")
+        time.sleep(2 ** i)
+    raise SystemExit("Alpaca stopped answering. Run the same command again: it continues where it stopped.")
+
+
+def pages(path, params):
+    out, tok = {}, None
+    while True:
+        j = get(path, dict(params, page_token=tok) if tok else params)
+        for s, b in (j.get("bars") or {}).items():
+            out.setdefault(s, []).extend(b)
+        tok = j.get("next_page_token")
+        if not tok:
+            return out
+
+
+def save(obj, f):
+    tmp = Path(str(f) + f".{os.getpid()}.tmp")
+    with open(tmp, "wb") as fh:
+        pickle.dump(obj, fh)
+    os.replace(tmp, f)
+
+
+def load(f, default=None):
+    try:
+        with open(f, "rb") as fh:
+            return pickle.load(fh)
+    except (FileNotFoundError, EOFError, pickle.UnpicklingError):
+        return default
+
+
+def parallel(name, fn, items, workers=8):
+    """Runs fn(item) for all items with a progress line. A source the account cannot use is reported once and skipped."""
+    t0, out, last, bad = time.time(), {}, time.time(), None
+
+    def safe(x):
+        try:
+            return fn(x)
+        except Unavailable as e:
+            return e
+    with ThreadPoolExecutor(workers) as ex:
+        for k, (x, r) in enumerate(zip(items, ex.map(safe, items)), 1):
+            if isinstance(r, Unavailable):
+                bad = bad or r
+            elif r is not None:
+                out[x] = r
+            if time.time() - last > 20:
+                last = time.time()
+                print(f"  {name}: {k:,} of {len(items):,} ({last - t0:.0f}s)", flush=True)
+    print(f"  {name}: {len(out):,} of {len(items):,} ready ({time.time() - t0:.0f}s)" + (f" | some skipped: {bad}" if bad else ""), flush=True)
+    return out
+
+
+# ================================================================ PART A: stock data, 2018-06 to today
+def daily_panel(symbols):
+    """Completed daily bars as {field: dates x tickers}. SIP = every US exchange."""
+    def one(chunk):
+        raw = pages("/v2/stocks/bars", {"symbols": ",".join(chunk), "timeframe": "1Day", "start": WARMUP, "limit": 10000, "feed": "sip", "adjustment": "all"})
+        return [(b["t"][:10], s, b["o"], b["h"], b["l"], b["c"], b["v"], b.get("n"), b.get("vw")) for s, bars in raw.items() for b in bars]
+    syms = sorted(set(symbols))
+    with ThreadPoolExecutor(6) as ex:
+        rows = [r for part in ex.map(one, [syms[i:i + 10] for i in range(0, len(syms), 10)]) for r in part]
+    d = pd.DataFrame(rows, columns=["date", "sym", "open", "high", "low", "close", "volume", "trades", "vwap"])
+    now = datetime.now(ET)
+    if now.hour * 60 + now.minute < 975:
+        d = d[d.date < now.strftime("%Y-%m-%d")]
+    d["date"] = pd.to_datetime(d.date)
+    d = d.drop_duplicates(["date", "sym"])
+    return {k: d.pivot(index="date", columns="sym", values=k).astype(float).sort_index() for k in ("open", "high", "low", "close", "volume", "trades", "vwap")}
+
+
+INTRA = ["o", "c", "orb_h", "orb_l", "vwap", "rv", "open_share", "last_hr", "pm_h", "pm_l", "pm_last", "pm_share", "ah_h", "ah_l", "ah_last", "px10", "vwap10", "vol10"]
+
+
+def summarise_day(bars):
+    """One day of 15-minute bars (4 AM to 8 PM) -> the scanner's pre-market, opening-range, VWAP and after-hours numbers."""
+    pm = [b for b in bars if b[0] < "09:30"]
+    rth = [b for b in bars if "09:30" <= b[0] < "16:00"]
+    ah = [b for b in bars if b[0] >= "16:00"]
+    if len(rth) < 8 or rth[0][0] != "09:30":
+        return None
+    nan = float("nan")
+    vol = sum(b[5] for b in rth) or 1
+    o, c = rth[0][1], rth[-1][4]
+    steps = [math.log(rth[0][4] / o)] + [math.log(b[4] / a[4]) for a, b in zip(rth, rth[1:])]
+    first = [b for b in rth if b[0] < "10:00"]
+    v10 = sum(b[5] for b in first) or 1
+    vw = lambda x, v: sum(b[6] * b[5] for b in x) / v
+    return (o, c, rth[0][2], rth[0][3], vw(rth, vol), math.sqrt(sum(s * s for s in steps)), v10 / vol, math.log(c / rth[-4][1]),
+            max(b[2] for b in pm) if pm else nan, min(b[3] for b in pm) if pm else nan, pm[-1][4] if pm else nan, sum(b[5] for b in pm) / vol,
+            max(b[2] for b in ah) if ah else nan, min(b[3] for b in ah) if ah else nan, ah[-1][4] if ah else nan,
+            first[-1][4], vw(first, v10), v10)
+
+
+_ET = {}
+
+
+def et(ts):
+    if ts not in _ET:
+        x = pd.Timestamp(ts).tz_convert("America/New_York")
+        _ET[ts] = (x.strftime("%Y-%m-%d"), x.strftime("%H:%M"))
+    return _ET[ts]
+
+
+def intraday(sym):
+    """15-minute bars including pre-market and after-hours, reduced to one row per day and saved (later runs fetch only new days)."""
+    f = STORE9 / f"intra_{sym}.pkl"
+    rows = load(f, {})
+    start = max(rows) if rows else WARMUP
+    today = datetime.now(ET).strftime("%Y-%m-%d")
+    by = {}
+    p = {"symbols": sym, "timeframe": "15Min", "start": start, "limit": 10000, "feed": "sip", "adjustment": "split"}
+    for b in pages("/v2/stocks/bars", p).get(sym, []):
+        d, hm = et(b["t"])
+        by.setdefault(d, []).append((hm, b["o"], b["h"], b["l"], b["c"], b["v"], b.get("vw") or b["c"]))
+    for d, bars in by.items():
+        r = summarise_day(sorted(bars))
+        if r and (d < today or datetime.now(ET).hour >= 16):
+            rows[d] = r
+    save(rows, f)
+    return rows
+
+
+def auctions(syms):
+    def one(chunk):
+        out, tok = {}, None
+        while True:
+            p = {"symbols": ",".join(chunk), "start": WARMUP, "limit": 10000, "feed": "sip"}
+            j = get("/v2/stocks/auctions", dict(p, page_token=tok) if tok else p)
+            for s, ds in (j.get("auctions") or {}).items():
+                for x in ds:        # the official print is repeated by several venues: keep the largest
+                    a, b = (max([q.get("s", 0) for q in x.get(k) or []], default=0) for k in ("o", "c"))
+                    e = out.setdefault((x["d"], s), [0, 0])
+                    e[0], e[1] = max(e[0], a), max(e[1], b)
+            tok = j.get("next_page_token")
+            if not tok:
+                return out
+    res = parallel("opening/closing auctions", one, [tuple(syms[i:i + 5]) for i in range(0, len(syms), 5)])
+    rows = [(d, s, *v) for part in res.values() for (d, s), v in part.items()]
+    return pd.DataFrame(rows, columns=["date", "sym", "a_open", "a_close"]) if rows else None
+
+
+# ---------------------------------------------------------------- news and earnings
+FINANCE_VADER_LEXICON = {
+    "beat": 2.4, "beats": 2.4, "beating": 2.2, "blowout": 2.8, "crushed": 2.2,
+    "outperform": 2.6, "outperforms": 2.6, "outperforming": 2.4, "overweight": 1.9,
+    "upgrade": 2.7, "upgraded": 2.7, "upgrades": 2.5, "buy": 1.6, "strongbuy": 2.8,
+    "raised": 2.1, "raises": 2.1, "raising": 1.9, "hike": 1.4, "hiked": 1.4,
+    "record": 1.8, "records": 1.8, "accelerate": 2.0, "accelerating": 2.1,
+    "acceleration": 2.0, "expansion": 1.8, "growing": 1.7, "growth": 1.8,
+    "profitable": 2.1, "profitability": 2.0, "margin": 0.8, "accretive": 2.2,
+    "buyback": 2.1, "buybacks": 2.1, "repurchase": 1.8, "dividend": 1.4,
+    "backlog": 1.5, "oversubscribed": 2.3, "contract": 1.2, "awarded": 1.9,
+    "partnership": 1.8, "approved": 2.3, "approval": 2.3, "clearance": 1.9,
+    "breakthrough": 2.6, "catalyst": 1.6, "tailwind": 1.9, "tailwinds": 1.9,
+    "upside": 2.2, "undervalued": 2.2, "discount": 1.2, "turnaround": 1.8,
+    "rebound": 2.0, "rebounding": 2.0, "recovery": 1.9, "recovering": 1.9,
+    "resilient": 1.8, "dominance": 2.1, "dominant": 2.0, "leader": 1.6,
+    "miss": -2.5, "misses": -2.5, "missed": -2.5, "missing": -2.2,
+    "underperform": -2.6, "underperforms": -2.6, "underweight": -1.9,
+    "downgrade": -2.8, "downgraded": -2.8, "downgrades": -2.6, "sell": -1.6,
+    "slashed": -2.7, "slash": -2.6, "cut": -1.9, "cuts": -1.9, "cutting": -1.8,
+    "lowered": -2.1, "lowers": -2.1, "lowering": -2.0, "trimmed": -1.6,
+    "weak": -2.1, "weakness": -2.2, "soft": -1.5, "softness": -1.6, "slowdown": -2.2,
+    "slowing": -1.9, "deceleration": -2.2, "decelerating": -2.2, "contraction": -2.3,
+    "dilution": -2.8, "dilutive": -2.6, "offering": -2.0, "shelf": -1.4,
+    "layoffs": -2.2, "layoff": -2.2, "restructuring": -1.5, "writedown": -2.4,
+    "impairment": -2.3, "restatement": -2.8, "accounting": -1.0, "fraud": -3.5,
+    "probe": -2.3, "investigation": -2.4, "subpoena": -2.9, "lawsuit": -2.2,
+    "litigation": -2.0, "antitrust": -2.1, "fine": -1.8, "fined": -2.0,
+    "penalty": -2.0, "recall": -2.3, "recalls": -2.3, "halt": -2.2, "halted": -2.4,
+    "delisting": -3.2, "delisted": -3.4, "bankruptcy": -3.6, "bankrupt": -3.6,
+    "default": -3.2, "insolvency": -3.4, "insolvent": -3.4, "debt": -1.3,
+    "headwind": -2.0, "headwinds": -2.0, "downside": -2.3, "overvalued": -2.2,
+    "bubble": -2.3, "recession": -2.6, "stagflation": -2.4, "inflation": -1.4,
+    "tariff": -1.5, "tariffs": -1.6, "sanctions": -2.1, "ban": -2.3, "banned": -2.4,
+    "bull": 2.3, "bulls": 2.3, "bullish": 2.8, "calls": 1.3, "call": 0.9,
+    "leaps": 1.5, "long": 1.4, "longs": 1.4, "breakout": 2.5, "breaking": 1.3,
+    "surge": 2.6, "surges": 2.6, "surging": 2.5, "soar": 2.7, "soars": 2.7,
+    "soaring": 2.6, "rally": 2.4, "rallies": 2.4, "rallying": 2.3, "rip": 2.3,
+    "ripping": 2.5, "rips": 2.4, "skyrocket": 3.0, "skyrocketing": 3.0,
+    "parabolic": 2.6, "vertical": 2.1, "ath": 2.4, "squeeze": 2.2, "squeezing": 2.3,
+    "gamma": 1.2, "sweep": 1.5, "sweeps": 1.6, "accumulation": 1.9, "accumulating": 1.9,
+    "reclaim": 1.8, "reclaimed": 1.9, "bounce": 1.7, "bouncing": 1.8, "support": 1.2,
+    "green": 1.7, "printing": 2.4, "printed": 2.4, "prints": 2.2, "itm": 1.4,
+    "bear": -2.3, "bears": -2.3, "bearish": -2.8, "puts": -1.3, "put": -0.9,
+    "short": -1.6, "shorts": -1.6, "shorting": -1.8, "shorted": -1.7,
+    "breakdown": -2.5, "plunge": -2.8, "plunges": -2.8, "plunging": -2.7,
+    "plummet": -2.9, "plummets": -2.9, "plummeting": -2.8, "crash": -3.1,
+    "crashing": -3.0, "crashed": -3.0, "selloff": -2.6, "dump": -2.5, "dumping": -2.6,
+    "dumped": -2.5, "tank": -2.6, "tanks": -2.6, "tanking": -2.6, "tanked": -2.6,
+    "drill": -2.2, "drilling": -2.4, "drilled": -2.4, "bleed": -2.3, "bleeding": -2.4,
+    "nosedive": -2.9, "freefall": -3.0, "bloodbath": -3.2, "red": -1.6,
+    "rejected": -2.0, "rejection": -2.0, "resistance": -1.0, "overbought": -1.5,
+    "capitulation": -2.7, "liquidation": -2.8, "liquidated": -2.9, "margin": -1.0,
+    "ivcrush": -2.4, "theta": -0.8, "worthless": -3.0, "expired": -1.4,
+    "moon": 2.4, "mooning": 2.7, "moonshot": 2.6, "rocket": 2.5, "rockets": 2.6,
+    "tendies": 2.7, "lambo": 2.4, "yolo": 1.8, "btfd": 2.2, "hodl": 2.0,
+    "diamond": 2.0, "apes": 1.6, "ape": 1.5, "stonk": 1.5, "stonks": 1.7,
+    "send": 1.4, "sending": 1.6, "loaded": 1.8, "loading": 1.8, "allin": 2.1,
+    "multibagger": 2.8, "tenbagger": 3.0, "bagger": 2.2, "gem": 2.1,
+    "juicy": 1.9, "free": 1.2, "chad": 1.6, "king": 1.8, "goat": 2.2,
+    "lfg": 2.6, "wagmi": 2.3, "dip": 0.6, "bought": 1.3, "buying": 1.5,
+    "🚀": 2.8, "💎": 2.2, "🙌": 1.9, "📈": 2.4, "🐂": 2.5, "🔥": 2.1,
+    "💰": 2.2, "🤑": 2.4, "🟢": 1.8, "🌙": 2.3,
+    "guh": -3.0, "rekt": -2.9, "cooked": -2.5, "toast": -2.3, "dead": -2.5,
+    "bagholder": -2.7, "bagholding": -2.7, "bags": -1.8, "paperhands": -2.2,
+    "rug": -2.6, "rugged": -2.9, "rugpull": -3.1, "scam": -3.2, "ponzi": -3.3,
+    "trash": -2.6, "garbage": -2.6, "dumpster": -2.7, "clown": -2.1,
+    "fud": -1.8, "trap": -2.2, "bulltrap": -2.5, "deadcat": -2.3, "cope": -1.7,
+    "copium": -1.9, "hopium": -1.4, "wendys": -2.1, "rope": -3.0, "wiped": -2.9,
+    "blown": -2.5, "blew": -2.3, "fucked": -2.8, "screwed": -2.6, "doomed": -2.9,
+    "📉": -2.5, "🐻": -2.5, "🩸": -2.6, "💀": -2.5, "🤡": -2.1, "🗑️": -2.5,
+    "🔴": -1.8, "💩": -2.6, "🧻": -1.9,
+    "etf": 0.4, "etfs": 0.4, "index": 0.3, "fund": 0.3, "funds": 0.3, "dividend": 1.3,
+    "distributions": 0.8, "distribution": 0.7, "yield": 0.9, "yields": 0.8, "income": 1.0,
+    "inflow": 1.8, "inflows": 1.9, "outflow": -1.8, "outflows": -1.9, "capex": 0.7,
+    "hyperscaler": 0.9, "hyperscalers": 0.9, "supercomputer": 1.2, "ai": 0.8,
+    "chip": 0.5, "chips": 0.5, "semiconductor": 0.6, "memory": 0.6, "nand": 0.5,
+    "beat": 2.4, "beats": 2.4, "climbs": 2.1, "climb": 1.9, "edges": 1.2, "higher": 1.5,
+    "lower": -1.5, "falls": -2.0, "fall": -1.8, "drop": -1.9, "drops": -2.0, "dropped": -2.0,
+    "slide": -1.9, "slides": -1.9, "slump": -2.1, "tumbled": -2.4, "tumbles": -2.3,
+    "forecast": 0.6, "forecasts": 0.6, "prediction": 0.5, "predictions": 0.5,
+    "outlook": 0.7, "valuation": 0.5, "valuations": 0.5, "bargain": 1.8, "bargains": 1.8,
+    "cheap": 1.4, "cheapest": 1.6, "expensive": -1.3, "overdone": 1.1, "panic": -2.3,
+    "fears": -2.0, "fear": -2.0, "risk": -1.4, "risks": -1.5, "warning": -1.9, "warn": -1.8,
+    "warns": -1.8, "selloff": -2.5, "rebound": 2.0, "bottom": 0.9, "bottomed": 1.4,
+    "boost": 2.1, "jump": 2.0, "jumps": 2.1, "jumping": 2.0, "soars": 2.6, "surge": 2.5,
+    "merger": 1.1, "deal": 1.3, "talks": 0.5, "approval": 2.2, "wins": 2.2, "win": 2.0,
+    "expansion": 1.8, "investing": 0.8, "investment": 0.9, "portfolio": 0.5, "diversification": 0.8,
+    "hedging": 0.4, "hedge": 0.4, "strategies": 0.5, "strategy": 0.5, "options": 0.4,
+    "rate": -0.3, "rates": -0.3, "hike": -1.4, "hikes": -1.5, "cut": -1.2, "cuts": -1.2,
+    "inflation": -1.3, "deflation": -1.5, "fed": -0.2, "treasury": 0.3, "bond": 0.4, "bonds": 0.4,
+    "unlock": -1.6, "removal": -2.1, "kicked": -2.3, "forced": -1.9, "selling": -1.7,
+    "buying": 1.5, "buy": 1.6, "hold": 0.8, "overweight": 1.9, "outperform": 2.5,
+    "maintains": 1.1, "initiates": 1.2, "coverage": 0.6, "adjusts": 0.4, "target": 0.7,
+    "record": 1.7, "milestone": 1.8, "breakout": 2.4, "support": 1.2, "resistance": -0.9,
+}
+EARN = re.compile(r"\bQ[1-4]\b.{0,45}\b(?:adj\.? ?)?EPS\b.{0,80}\b(?:beats?|miss(?:es)?|in-?line|estimate|consensus|vs|up from|down from)\b|\b(?:reports|posts|announces)\b.{0,30}\b(?:Q[1-4]|(?:first|second|third|fourth)[- ]quarter)\b.{0,40}\b(?:results|earnings|profit|loss|revenue)", re.I)
+NOT_EARN = re.compile(r"preview|expects?|sees |guidance|outlook|ahead of|what to|before|estimates? for|to report|will report", re.I)
+
+
+def make_scorer():
+    try:
+        from vaderSentiment.vaderSentiment import SentimentIntensityAnalyzer
+    except ImportError:
+        return None
+    a = SentimentIntensityAnalyzer()
+    a.lexicon.update(FINANCE_VADER_LEXICON)
+    return lambda t: a.polarity_scores(t)["compound"]
+
+
+def news(sym, score):
+    """[(time, VADER score, number of tickers tagged, is-an-earnings-report)] since 2018, saved; later runs fetch only what is new."""
+    f = STORE9 / f"news_{sym}.pkl"
+    rows, tok = load(f, []), None
+    seen = {r[0] for r in rows[-200:]}
+    p = {"symbols": sym, "start": rows[-1][0] if rows else WARMUP, "limit": 50, "sort": "asc"}
+    while True:
+        j = get("/v1beta1/news", dict(p, page_token=tok) if tok else p)
+        for a in j.get("news") or []:
+            if a["created_at"] in seen:
+                continue
+            h = a.get("headline") or ""
+            n = len(a.get("symbols") or [1])
+            rows.append((a["created_at"], round(score(h), 3), n, bool(n <= 2 and EARN.search(h) and not NOT_EARN.search(h))))
+        tok = j.get("next_page_token")
+        if not tok:
+            break
+    save(rows, f)
+    return rows
+
+
+def news_panels(raw, idx, cols):
+    """Articles after 4 PM count for the next trading day, so nothing is known early."""
+    days = idx.to_numpy()
+    n = {k: pd.DataFrame(0.0, index=idx, columns=cols) for k in ("n", "s", "night_n", "night_s")}
+    last_earn = pd.DataFrame(np.nan, index=idx, columns=cols)
+    for sym, rows in raw.items():
+        if sym not in cols or not rows:
+            continue
+        d = pd.DataFrame(rows, columns=["t", "s", "k", "e"])
+        t = pd.to_datetime(d.t, utc=True, format="ISO8601").dt.tz_convert("America/New_York").dt.tz_localize(None)
+        mins = t.dt.hour * 60 + t.dt.minute
+        day = t.dt.normalize() + pd.to_timedelta((mins >= 960).astype(int), unit="D")
+        pos = np.searchsorted(days, day.to_numpy().astype(days.dtype))
+        ok = pos < len(days)
+        w = 1 / np.sqrt(d.k.clip(lower=1))                         # an article tagging many tickers says less about each
+        night = ok & ((mins >= 960) | (mins < 600) | (day.to_numpy() != days[np.minimum(pos, len(days) - 1)]))
+        for key, m, v in (("n", ok, w), ("s", ok, w * d.s), ("night_n", night, w), ("night_s", night, w * d.s)):
+            n[key][sym] = np.bincount(pos[m], weights=v[m], minlength=len(days))
+        e = np.sort(pos[ok & d.e.to_numpy()])
+        keep = []
+        for i in e:                                                # follow-up stories belong to the same report
+            if not keep or (days[i] - days[keep[-1]]) / np.timedelta64(1, "D") > 45:
+                keep.append(i)
+        if len(keep) >= 3:
+            s = pd.Series(np.nan, index=range(len(days)))
+            s.iloc[keep] = keep
+            s = s.ffill().to_numpy()
+            has = ~np.isnan(s)
+            since = np.full(len(days), np.nan)
+            since[has] = (days[has] - days[s[has].astype(int)]) / np.timedelta64(1, "D")
+            last_earn[sym] = since
+    n["since_earn"] = last_earn
+    return n
+
+
+def dividends(syms):
+    """{ticker: sorted ex-dividend dates}"""
+    def one(chunk):
+        out, tok = [], None
+        while True:
+            p = {"symbols": ",".join(chunk), "types": "cash_dividend", "start": WARMUP, "end": (datetime.now(ET) + timedelta(days=60)).strftime("%Y-%m-%d"), "limit": 1000}
+            j = get("/v1/corporate-actions", dict(p, page_token=tok) if tok else p)
+            out += [(x["symbol"], x["ex_date"]) for x in (j.get("corporate_actions") or {}).get("cash_dividends") or [] if x.get("ex_date")]
+            tok = j.get("next_page_token")
+            if not tok:
+                return out
+    res = parallel("dividends", one, [tuple(syms[i:i + 40]) for i in range(0, len(syms), 40)])
+    out = {}
+    for part in res.values():
+        for s, d in part:
+            out.setdefault(s, set()).add(d)
+    return {s: sorted(v) for s, v in out.items()}
+
+
+def bitcoin():
+    try:
+        raw = pages("/v1beta3/crypto/us/bars", {"symbols": "BTC/USD", "timeframe": "1Day", "start": "2020-06-01", "limit": 10000})
+    except Unavailable as e:
+        print(f"  bitcoin skipped: {e}")
+        return None
+    b = raw.get("BTC/USD") or []
+    return pd.Series({pd.Timestamp(x["t"][:10]): x["c"] for x in b}, dtype=float).sort_index() if b else None
+
+
+def gather():
+    """Everything Part A learns from."""
+    syms = CORE + TICKERS + wanted_tickers() + active_tickers()
+    print("PART A: downloading stock history...", flush=True)
+    P = daily_panel(syms)
+    C = P["close"]
+    n, first = C.notna().sum(), C.apply(pd.Series.first_valid_index)
+    old = first <= C.index[0] + pd.Timedelta(days=15)              # already listed when the history starts
+    young = {s: int(n[s]) for s in C.columns if n[s] < MIN_DAYS and not old[s]}
+    move = day_vol(P).median()
+    drop = set(young) | set(move[~(move >= 0.0015)].index)         # T-bill funds barely move; they would flatter the results
+    if young:
+        print(f"  UNTRACKED (under {MIN_DAYS} days): " + ", ".join(f"{s} ({d}d)" for s, d in sorted(young.items())))
+    P = {k: v.drop(columns=[c for c in v.columns if c in drop]) for k, v in P.items()}
+    cols, idx = list(P["close"].columns), P["close"].index
+    x = {"untracked": young, "established": {s: bool(old[s]) for s in cols}}
+    raw = parallel("15-minute bars, pre-market to after-hours", intraday, cols)
+    frames = {s: pd.DataFrame.from_dict(r, orient="index", columns=INTRA) for s, r in raw.items() if r}
+    for k in INTRA:
+        x[k] = pd.DataFrame({s: f[k] for s, f in frames.items()}, dtype=float)
+        x[k].index = pd.to_datetime(x[k].index)
+        x[k] = x[k].reindex(index=idx, columns=cols)
+    a = auctions(cols)
+    for k in ("a_open", "a_close"):
+        x[k] = None if a is None else a.assign(date=pd.to_datetime(a.date)).groupby(["date", "sym"])[k].max().unstack().reindex(index=idx, columns=cols).astype(float)
+    x["news"] = None
+    if USE_NEWS:
+        score = make_scorer()
+        if score is None:
+            print("  news skipped: run  pip install vaderSentiment")
+        else:
+            got = parallel("news headlines", lambda s: news(s, score), cols)
+            x["news"] = news_panels(got, idx, cols) if got else None
+    x["div"] = dividends(cols)
+    x["btc"] = bitcoin()
+    return P, x
+
+
+def wanted_tickers():
+    """Tickers the scanner looked at, so they have a forecast next time."""
+    p = WANTED
+    try:
+        return [s for s in json.loads(p.read_text()) if isinstance(s, str) and s.isalpha()] if p.exists() else []
+    except ValueError:
+        return []
+
+
+def active_tickers():
+    out = []
+    for by in ("volume", "trades"):
+        try:
+            out += [x["symbol"] for x in get("/v1beta1/screener/stocks/most-actives", {"by": by, "top": 100}).get("most_actives", [])]
+        except Unavailable as e:
+            print(f"  screener skipped: {e}")
+    return [s for s in out if s.isalpha() and len(s) <= 5]
+
+
+# ================================================================ PART A: signals and labels
+def day_vol(P):
+    """One-day volatility from open/high/low/close plus the overnight gap."""
+    O, H, L, C = P["open"], P["high"], P["low"], P["close"]
+    gk = (0.5 * np.log(H / L) ** 2 - 0.386 * np.log(C / O) ** 2).clip(lower=1e-8)
+    return np.sqrt(gk + np.log(O / C.shift()) ** 2)
+
+
+BASE = []            # filled by signals(): price-only inputs, the comparison model
+SIGNED = set()       # inputs whose meaning flips between calls and puts
+
+
+def signals(P, x):
+    """All inputs for each ticker and day, using only what was known by that evening."""
+    O, H, L, C, V = (P[k] for k in ("open", "high", "low", "close", "volume"))
+    idx, cols = C.index, C.columns
+    lr = np.log(C).diff()
+    mkt = lr.mean(axis=1)
+    sd = lr.rolling(63).std()
+    dv = day_vol(P)
+    wide = lambda s: pd.DataFrame(np.repeat(np.asarray(s, float)[:, None], len(cols), 1), index=idx, columns=cols)
+    log = lambda a: np.log(a.where(a > 0))
+    rel = lambda a, n=20: log(a) - np.log(a.where(a > 0).rolling(n, min_periods=n // 2).mean())
+    F = {}
+    # --- price-only set (what ML 7 uses)
+    for k in (1, 3, 5, 10, 21, 63):
+        F[f"r{k}"] = lr.rolling(k).sum() / (sd * np.sqrt(k))
+    for k in (1, 5, 21):
+        F[f"rs{k}"] = F[f"r{k}"].sub(F[f"r{k}"].median(axis=1), axis=0)
+        F[f"mk{k}"] = wide(mkt.rolling(k).sum() / (mkt.rolling(63).std() * np.sqrt(k)))
+    for k in (1, 5, 10, 21, 63):
+        F[f"v{k}"] = np.log(np.sqrt((dv ** 2).rolling(k).mean()))
+    for k in (5, 21):
+        F[f"mv{k}"] = wide(np.log(np.sqrt((mkt ** 2).rolling(k).mean()) + 1e-5))
+    up, dn = lr.clip(lower=0).rolling(14).mean(), (-lr.clip(upper=0)).rolling(14).mean()
+    F["rsi"] = up / (up + dn) - 0.5
+    F["ibs"] = (C - L) / (H - L).replace(0, np.nan) - 0.5
+    F["gap"] = np.log(O / C.shift()) / sd
+    F["volz"] = rel(V)
+    F["volz5"] = np.log(V.rolling(5).mean() / V.rolling(63).mean())
+    F["hi"] = (C / H.rolling(63).max() - 1) / sd
+    F["s50"] = np.log(C / C.rolling(50).mean()) / sd
+    F["q63"] = (lr.abs() > 4 * sd.shift()).astype(float).shift(57).rolling(12).sum()
+    F["dow"] = wide(idx.dayofweek)
+    BASE[:] = list(F)
+    # --- the scanner's other daily indicators
+    atr = np.maximum(H - L, np.maximum((H - C.shift()).abs(), (L - C.shift()).abs()))
+    F["atr_pct"] = np.log(atr.rolling(14).mean() / C)
+    F["hl_range"] = np.log(H / L) / sd
+    F["sma10"] = np.log(C / C.rolling(10).mean()) / sd
+    macd = C.ewm(span=12, adjust=False).mean() - C.ewm(span=26, adjust=False).mean()
+    F["macd"] = (macd - macd.ewm(span=9, adjust=False).mean()) / C / sd
+    F["ema9_21"] = np.log(C.ewm(span=9, adjust=False).mean() / C.ewm(span=21, adjust=False).mean()) / sd
+    F["bb_width"] = np.log(C.rolling(20).std() / C.rolling(20).mean())
+    F["hi20"] = (C / H.rolling(20).max() - 1) / sd
+    F["lo20"] = (C / L.rolling(20).min() - 1) / sd
+    F["trend_eff"] = (C - C.shift(14)).abs() / atr.rolling(14).sum()
+    o_, c_, u_, d_ = np.log(O / C.shift()), np.log(C / O), np.log(H / O), np.log(L / O)
+    k = 0.34 / (1.34 + 21 / 19)
+    F["yz"] = 0.5 * np.log((o_.rolling(20).var() + k * c_.rolling(20).var() + (1 - k) * (u_ * (u_ - c_) + d_ * (d_ - c_)).rolling(20).mean()).clip(lower=1e-7) * 252)
+    F["vs_pdh"] = np.log(C / H.shift()) / sd
+    F["vs_pdl"] = np.log(C / L.shift()) / sd
+    for m in ("SPY", "QQQ"):
+        if m in cols:
+            r5 = lr[m].rolling(5).sum()
+            F[f"rs_{m.lower()}5"] = lr.rolling(5).sum().sub(r5, axis=0) / (sd * 5 ** 0.5)
+            F[f"{m.lower()}_sma20"] = wide(np.log(C[m] / C[m].rolling(20).mean()))
+            F[f"{m.lower()}_vs_vwap"] = wide(np.log(C[m] / P["vwap"][m]) / sd[m])
+    if "SPY" in cols:
+        vix = lr["SPY"].rolling(20).std() * 252 ** 0.5
+        F["vix"], F["vix_chg"] = wide(np.log(vix)), wide(np.log(vix / vix.shift(5)))
+    F["day_vwap"] = np.log(C / P["vwap"].where(P["vwap"] > 0)) / sd
+    F["trade_surge"], F["trade_size"] = rel(P["trades"]), rel(V / P["trades"].where(P["trades"] > 0))
+    F["mover_rank"] = lr.rank(axis=1, pct=True) - 0.5
+    F["active_rank"] = (C * V).rank(axis=1, pct=True)
+    # --- intraday: pre-market, opening range, VWAP, after-hours
+    F["rv1"] = log(x["rv"])
+    F["rv5"], F["rv21"] = 0.5 * np.log((x["rv"] ** 2).rolling(5, min_periods=3).mean()), 0.5 * np.log((x["rv"] ** 2).rolling(21, min_periods=10).mean())
+    F["orb_range"] = np.log(x["orb_h"] / x["orb_l"]) / sd
+    F["orb_break"] = (x["c"] > x["orb_h"]).astype(float) - (x["c"] < x["orb_l"]).astype(float)
+    F["vwap_close"] = np.log(x["c"] / x["vwap"]) / sd
+    F["open_share"], F["last_hr"] = rel(x["open_share"]), x["last_hr"] / sd
+    F["pm_range"], F["pm_volume"] = np.log(x["pm_h"] / x["pm_l"]) / sd, rel(x["pm_share"])
+    F["pm_fade"] = np.log(x["o"] / x["pm_last"]) / sd
+    F["ah_range"], F["ah_move"] = np.log(x["ah_h"] / x["ah_l"]) / sd, np.log(x["ah_last"] / x["c"]) / sd
+    # --- auctions, news, earnings, dividends, bitcoin
+    for a in ("a_open", "a_close"):
+        if x[a] is not None:
+            F["moc" if a == "a_close" else "open_auction"] = rel(x[a] / V.where(V > 0))
+    if x["news"] is not None:
+        N = x["news"]
+        F["news_n"] = np.log1p(N["n"]) - np.log1p(N["n"].rolling(63, min_periods=20).mean())
+        F["news_n5"] = np.log1p(N["n"].rolling(5).sum())
+        F["vader1"], F["vader5"] = N["s"] / (N["n"] + 1), N["s"].rolling(5).sum() / (N["n"].rolling(5).sum() + 2)
+        F["vader_mkt"] = wide(N["s"].sum(axis=1) / (N["n"].sum(axis=1) + 1))
+        F["since_earn"] = N["since_earn"].clip(upper=120)
+        F["to_earn"] = (91 - N["since_earn"]).clip(-15, 91)       # companies report about every 91 days
+    if x["div"]:
+        to = pd.DataFrame(60.0, index=idx, columns=cols)
+        days = idx.to_numpy()
+        for s, ds in x["div"].items():
+            if s in cols:
+                ex = np.array(ds, dtype="datetime64[ns]")
+                i = np.searchsorted(ex, days, side="right")
+                has = i < len(ex)
+                v = np.full(len(days), 60.0)
+                v[has] = np.minimum(60, (ex[i[has]] - days[has]) / np.timedelta64(1, "D"))
+                to[s] = v
+        F["to_exdiv"] = to
+    if x["btc"] is not None:
+        b = np.log(x["btc"]).shift().reindex(idx, method="ffill")  # yesterday's close: today's bitcoin bar is not finished yet
+        F["btc1"], F["btc5"] = wide(b.diff()), wide(b.diff(5))
+    SIGNED.clear()
+    SIGNED.update(f for f in F if f in ("rsi", "ibs", "gap", "hi", "s50", "sma10", "macd", "ema9_21", "hi20", "lo20", "vs_pdh", "vs_pdl", "day_vwap", "mover_rank", "orb_break",
+                                        "vwap_close", "last_hr", "pm_fade", "ah_move", "vader1", "vader5", "vader_mkt", "btc1", "btc5", "spy_sma20", "qqq_sma20", "spy_vs_vwap", "qqq_vs_vwap",
+                                        "rs_spy5", "rs_qqq5") or re.fullmatch(r"(r|rs|mk)\d+", f))
+    return F
+
+
+def labels(P, h=HORIZON):
+    H, L, C = P["high"], P["low"], P["close"]
+    tr = np.maximum(H - L, np.maximum((H - C.shift()).abs(), (L - C.shift()).abs()))
+    atr = tr.rolling(14).mean()
+    y, done = C * np.nan, C * 0
+    for j in range(1, h + 1):                       # which comes first: +1 ATR or -1 ATR
+        u, w, open_ = H.shift(-j) >= C + atr, L.shift(-j) <= C - atr, done == 0
+        y = y.mask(open_ & u & ~w, 1.0).mask(open_ & w & ~u, 0.0)
+        done = done.mask(open_ & (u | w), 1.0)
+    dv2 = day_vol(P) ** 2
+    return y, {k: np.log(np.sqrt(dv2.rolling(k).mean())).shift(-k) for k in HOLDS}
+
+
+def make_table(P, x):
+    F = signals(P, x)
+    y, fv = labels(P)
+    idx, cols = P["close"].index, P["close"].columns
+    flat = lambda a: a.reindex(index=idx, columns=cols).to_numpy(dtype="float32").ravel()
+    X = pd.DataFrame({k: flat(v) for k, v in F.items()})
+    for k, v in fv.items():
+        X[f"fv{k}"] = flat(v)
+    X["y"] = flat(y)
+    X.insert(0, "sym", np.tile(cols.to_numpy(), len(idx)))
+    X.insert(0, "date", np.repeat(idx.to_numpy(), len(cols)))
+    age = P["close"].notna().cumsum()
+    old = np.array([x["established"].get(s, False) for s in cols])
+    X["days"] = age.to_numpy().ravel()
+    keep = (np.where(old, True, age.to_numpy() >= MIN_DAYS)).ravel() & (X.date >= START).to_numpy()
+    X = X[keep].replace([np.inf, -np.inf], np.nan).dropna(subset=["v63", "r63"]).reset_index(drop=True)
+    fe = list(F)
+    X[fe] = X[fe].clip(-120, 120)
+    X["fv"] = X[f"fv{HORIZON}"]
+    return X, fe
+
+
+# ================================================================ PART A: models
+_HGB = dict(max_iter=150, learning_rate=0.04, max_leaf_nodes=15, min_samples_leaf=400, l2_regularization=10, max_features=0.6, max_bins=127, random_state=0)
+
+
+def linear(model):
+    return make_pipeline(SimpleImputer(strategy="median", keep_empty_features=True), StandardScaler(), model)
+
+
+def bias_fix(err):
+    """Log forecasts understate average variance. The top 1% (earnings-size jumps) is capped so it cannot inflate every ticker."""
+    return float(np.sqrt(np.exp(2 * err.clip(upper=err.quantile(0.99))).mean()))
+
+
+def fit_vol(tr, fe, k):
+    z = tr.dropna(subset=[f"fv{k}"])
+    if k != HORIZON:
+        z = z[z.date.isin(np.sort(z.date.unique())[::2])]          # neighbouring days overlap: every other day is enough
+    return [HistGradientBoostingRegressor(**_HGB).fit(z[fe], z[f"fv{k}"]), linear(Ridge(10)).fit(z[fe], z[f"fv{k}"])]
+
+
+def fit_stock(tr, fe):
+    d = tr.dropna(subset=["y"])
+    d = d[d.date.isin(np.sort(d.date.unique())[::2])]
+    v = tr.dropna(subset=["fv"])
+    return dict(vol={k: fit_vol(tr, fe, k) for k in HOLDS},
+                dir=[HistGradientBoostingClassifier(**_HGB).fit(d[fe], d.y), linear(LogisticRegression(C=0.01, max_iter=500)).fit(d[fe], d.y)],
+                base=float(d.y.mean()), simple=LinearRegression().fit(v[["v5", "v21"]], v.fv))
+
+
+def predict_stock(m, X, fe):
+    return ({k: np.mean([a.predict(X[fe]) for a in v], axis=0) for k, v in m["vol"].items()},
+            np.mean([a.predict_proba(X[fe])[:, 1] for a in m["dir"]], axis=0), m["simple"].predict(X[["v5", "v21"]]))
+
+
+def test_stock(X, fe):
+    dates = np.sort(X.date.unique())
+    if len(dates) < FIRST_TEST + 60:
+        raise SystemExit(f"Need at least {FIRST_TEST + 60} trading days of history, got {len(dates)}.")
+    base = [f for f in BASE if f in fe]
+    parts = []
+    for a in range(FIRST_TEST, len(dates), TEST_BLOCK):
+        tr = X[X.date <= dates[a - max(HOLDS) - 2]]                 # gap so no training label reaches into the test period
+        te = X[(X.date >= dates[a]) & (X.date <= dates[min(a + TEST_BLOCK, len(dates)) - 1])].copy()
+        m = fit_stock(tr, fe)
+        vps, te["dp"], te["vs"] = predict_stock(m, te, fe)
+        for k in HOLDS:
+            te[f"vp{k}"] = vps[k]
+        te["vb"] = np.mean([q.predict(te[base]) for q in fit_vol(tr, base, HORIZON)], axis=0)
+        te["guess"] = float(m["base"] >= 0.5)
+        if parts:
+            prev = pd.concat(parts)
+        else:
+            prev = tr[tr.date >= dates[max(0, a - 252)]]
+            back = predict_stock(m, prev, fe)[0]
+            prev = prev.assign(**{f"vp{k}": back[k] for k in HOLDS})
+        for k in HOLDS:
+            te[f"vol{k}"] = np.exp(te[f"vp{k}"]) * bias_fix((prev[f"fv{k}"] - prev[f"vp{k}"]).dropna()) * 252 ** 0.5
+        parts.append(te)
+        print(f"  tested {str(te.date.min())[:10]} to {str(te.date.max())[:10]}", flush=True)
+    full = pd.concat(parts)
+    save(full[["date", "sym", "dp"] + [f"vol{k}" for k in HOLDS]].reset_index(drop=True), OOF_FILE)
+    o = full.dropna(subset=["fv"])
+    o = o.assign(vp=o[f"vp{HORIZON}"])
+    r2 = lambda p, y=None: float(1 - (((o.fv if y is None else y) - p) ** 2).sum() / (((o.fv if y is None else y) - (o.fv if y is None else y).mean()) ** 2).sum())
+    month = lambda d: d.date.dt.to_period("M")
+    tstat = lambda s: float(s.mean() / (s.std() / math.sqrt(len(s)))) if len(s) > 3 and s.std() > 0 else 0.0
+    vt = tstat(((o.fv - o.vs) ** 2 - (o.fv - o.vp) ** 2).groupby(month(o)).mean())
+    vbt = tstat(((o.fv - o.vb) ** 2 - (o.fv - o.vp) ** 2).groupby(month(o)).mean())
+    d = o.dropna(subset=["y"])
+    hit, naive = ((d.dp >= 0.5) == (d.y == 1)).astype(float), (d.guess == d.y).astype(float)
+    dt_ = tstat((hit - naive).groupby(month(d)).mean())
+    sure = (d.dp - 0.5).abs()
+    sure = sure >= sure.quantile(0.9)
+    right, conf = (o.vp > o.v21) == (o.fv > o.v21), (o.vp - o.v21).abs()
+    top, simple = conf >= conf.quantile(0.8), (o.vs > o.v21) == (o.fv > o.v21)
+    z = o.sort_values(["sym", "date"])
+    z = z.assign(old=z.groupby("sym").vp.shift()).dropna(subset=["old"])
+    sur, need = (z.v1 - z.old).clip(-1.5, 1.5), z.fv - z.old
+    half_ = z.date <= z.date.sort_values().iloc[len(z) // 2]
+    b1, b0 = np.polyfit(sur[half_].astype(float), need[half_].astype(float), 1)
+    e = lambda q: float((q[~half_] ** 2).mean())
+    return dict(tested_at=time.time(), features=fe, first=str(o.date.min())[:10], last=str(o.date.max())[:10], n=len(o), tickers=int(o.sym.nunique()),
+                vol_r2=r2(o.vp), vol_r2_simple=r2(o.vs), vol_r2_price_only=r2(o.vb), vol_r2_20d=r2(o.v21), vol_t=vt, extra_t=vbt, vol_ok=bool(vt > 1.65),
+                volup_acc=float(right.mean()), volup_simple=float(simple.mean()), volup_acc_top20=float(right[top].mean()), volup_simple_top20=float(simple[top].mean()),
+                dir_acc=float(hit.mean()), dir_naive=float(naive.mean()), dir_t=dt_, dir_ok=bool(dt_ > 1.65 and hit.mean() > 0.5),
+                dir_sure=float(hit[sure].mean()), dir_sure_naive=float(naive[sure].mean()),
+                live_b0=float(b0), live_b1=float(b1), live_ok=bool(e(need - b0 - b1 * sur) < e(need) and b1 > 0),
+                r2_by_hold={k: (lambda q: r2(q[f"vp{k}"], q[f"fv{k}"]))(o.dropna(subset=[f"fv{k}"])) for k in HOLDS},
+                scale={k: bias_fix((o[f"fv{k}"] - o[f"vp{k}"]).dropna()) for k in HOLDS})
+
+
+def report_stock(t):
+    print(f"\n=== PART A ACCURACY ({t['first']} to {t['last']}, {t['tickers']} tickers, {t['n']:,} forecasts on unseen dates) ===")
+    print(f"MOVE SIZE  variation explained: ML 9 {t['vol_r2']:.1%} | price-only inputs {t['vol_r2_price_only']:.1%} | simple formula {t['vol_r2_simple']:.1%} | 20-day vol {t['vol_r2_20d']:.1%}")
+    print(f"           extra metrics vs price-only: {'reliably better' if t['extra_t'] > 1.65 else 'reliably worse' if t['extra_t'] < -1.65 else 'no reliable difference'} (t {t['extra_t']:+.1f})")
+    print(f"           volatility up or down vs last month: {t['volup_acc']:.1%} right (simple formula {t['volup_simple']:.1%}); most confident 20%: {t['volup_acc_top20']:.1%} ({t['volup_simple_top20']:.1%})")
+    print("           by holding period: " + " | ".join(f"{k}d {v:.0%}" for k, v in t["r2_by_hold"].items()))
+    print(f"           -> {'USED by the scanner' if t['vol_ok'] else 'NOT better than the simple formula: ignored'}")
+    print(f"DIRECTION  ML 9 {t['dir_acc']:.1%} | naive guess {t['dir_naive']:.1%} | most confident 10%: {t['dir_sure']:.1%} (naive {t['dir_sure_naive']:.1%})")
+    print(f"           -> {'USED by the scanner' if t['dir_ok'] else 'NO PROVEN EDGE: ignored (treated as 50/50)'}")
+
+
+def part_a(retest):
+    P, x = gather()
+    X, fe = make_table(P, x)
+    print(f"  {X.sym.nunique()} tickers, {len(X):,} rows, {len(fe)} inputs, {str(X.date.min())[:10]} to {str(X.date.max())[:10]}. Testing...", flush=True)
+    old = (load(MODEL_FILE) or {}).get("test")
+    fresh = old and not retest and OOF_FILE.exists() and time.time() - old["tested_at"] < RETEST_DAYS * 86400 and old["features"] == fe
+    t = old if fresh else test_stock(X, fe)
+    report_stock(t)
+    m = fit_stock(X, fe)
+    live = X[X.date == X.date.max()].copy()
+    v, p, _ = predict_stock(m, live, fe)
+    out = {s: dict(vol={k: float(np.exp(v[k][i]) * t["scale"][k] * 252 ** 0.5) for k in HOLDS}, day=float(np.exp(v[HORIZON][i])), up=float(p[i]), days=int(live.days.iloc[i]))
+           for i, s in enumerate(live.sym)}
+    save(dict(last_bar=str(X.date.max())[:10], horizon=HORIZON, test=t, vol_ok=t["vol_ok"], dir_ok=t["dir_ok"], tickers=out, untracked=x["untracked"]), MODEL_FILE)
+    print(f"Saved forecasts for {len(out)} tickers -> {MODEL_FILE}", flush=True)
+    return P, x, X, fe
+
+
+# ================================================================ PART B: option contracts
+def option_bars(job):
+    """{contract: [(date, time, open, high, low, close, volume)]}, saved to disk."""
+    frame, start, end, syms = job
+    f = STORE / (hashlib.md5(repr(job).encode()).hexdigest() + ".pkl")
+    if f.exists():
+        with open(f, "rb") as fh:
+            return pickle.load(fh)
+    raw = pages("/v1beta1/options/bars", {"symbols": ",".join(syms), "timeframe": frame, "start": start, "end": end, "limit": 10000})
+    out = {s: [(*et(b["t"]), b["o"], b["h"], b["l"], b["c"], b["v"]) for b in sorted(bars, key=lambda x: x["t"])] for s, bars in raw.items()}
+    tmp = f.with_suffix(f".{os.getpid()}.tmp")
+    with open(tmp, "wb") as fh:
+        pickle.dump(out, fh)
+    os.replace(tmp, f)
+    return out
+
+
+def run_jobs(name, jobs):
+    t0, done, last = time.time(), 0, 0.0
+    with ThreadPoolExecutor(8) as ex:
+        for job, res in zip(jobs, ex.map(option_bars, jobs)):
+            done += 1
+            if time.time() - last > 15 or done == len(jobs):
+                last = time.time()
+                print(f"  {name}: {done:,} of {len(jobs):,} ({last - t0:.0f}s)", flush=True)
+            yield job, res
+
+
+def closes(adjust):
+    raw = pages("/v2/stocks/bars", {"symbols": ",".join(TICKERS), "timeframe": "1Day", "start": FIRST, "limit": 10000, "feed": "sip", "adjustment": adjust})
+    return {s: {b["t"][:10]: b["c"] for b in bars} for s, bars in raw.items()}
+
+
+def cdf(x):
+    return 0.5 * (1 + math.erf(x / math.sqrt(2)))
+
+
+def bs(S, K, T, v, call):
+    if T <= 0 or v <= 0:
+        return max(0.0, S - K if call else K - S)
+    q = v * math.sqrt(T)
+    d = (math.log(S / K) + (RATE + v * v / 2) * T) / q
+    D = K * math.exp(-RATE * T)
+    return S * cdf(d) - D * cdf(d - q) if call else D * cdf(q - d) - S * cdf(-d)
+
+
+def implied(px, S, K, T, call):
+    lo, hi = 0.03, 4.0
+    if not bs(S, K, T, lo, call) < px < bs(S, K, T, hi, call):
+        return None
+    for _ in range(40):
+        m = (lo + hi) / 2
+        lo, hi = (m, hi) if bs(S, K, T, m, call) < px else (lo, m)
+    return (lo + hi) / 2
+
+
+def vol_for(vols, days):
+    ks = sorted(vols)
+    if days <= ks[0]:
+        return vols[ks[0]]
+    if days >= ks[-1]:
+        return vols[ks[-1]]
+    return float(np.sqrt(np.interp(days, ks, [vols[k] ** 2 * k for k in ks]) / days))
+
+
+def half(x):
+    return max(0.015, x * SPREAD / 2)
+
+
+def expirations(day):
+    """About 14, 28 and 42 days out (Fridays), or the monthly when the 42-day one is not a monthly."""
+    d0 = pd.Timestamp(day)
+    fri = [d0 + timedelta(days=n) for n in range(min_dte, max_dte + 1) if (d0 + timedelta(days=n)).weekday() == 4]
+    out = {min(fri, key=lambda e: abs((e - d0).days - n)) for n in (14, 28, 42)}
+    out |= {e for e in fri if 15 <= e.day <= 21 and (e - d0).days > 30}
+    return sorted(out)
+
+
+def candidates(px, days, signal, fc):
+    dayset, out = set(days), {}
+    for day in signal:
+        for e in expirations(day):
+            exp = e if e.strftime("%Y-%m-%d") in dayset else e - timedelta(days=1)      # Good Friday etc.
+            x = exp.strftime("%Y-%m-%d")
+            if x > days[-1] or x not in dayset:
+                continue
+            T = ((exp - pd.Timestamp(day)).days) / 365
+            for s in TICKERS:
+                S, v = px.get(s, {}).get(day), fc.get((day, s))
+                if S is None or v is None or S < min_stock_price:
+                    continue
+                vol = vol_for(v, T * 252)
+                step = 0.5 if S < 30 else 1 if S < 100 else 2.5 if S < 250 else 5
+                for K in (round(i * step, 2) for i in range(int(S * 0.75 / step), int(S * 1.25 / step) + 1)):
+                    if step == 2.5 and K % 5 and S > 175:
+                        continue
+                    for call in (True, False):
+                        if option_filter != "ALL" and option_filter != ("CALL" if call else "PUT"):
+                            continue
+                        if not min_contract_price * 0.4 <= bs(S, K, T, vol, call) <= budget_cap / 100 * 2:   # cannot be near the price range
+                            continue
+                        occ = f"{s}{exp:%y%m%d}{'C' if call else 'P'}{int(round(K * 1000)):08d}"
+                        out[(day, occ)] = dict(day=day, sym=s, spot=S, strike=K, call=call, exp=x)
+    return out
+
+
+def trade(c, bars, days, pos, px, split, vols):
+    day, S, K, call, exp, sym = c["day"], c["spot"], c["strike"], c["call"], c["exp"], c["sym"]
+    today = [b for b in bars if b[0] == day and b[1] < "16:00"]
+    if not today or today[-1][1] < "15:30":            # last trade must be near the close to compare with the stock's close
+        return []
+    mid = today[-1][5]
+    if not min_contract_price <= mid <= budget_cap / 100:
+        return []
+    i0, i1 = pos[day], pos[exp]
+    n = i1 - i0
+    if n < 3:
+        return []
+    window = days[i0:i1 + 1]
+    adj = [split[sym].get(d, np.nan) / px[sym].get(d, np.nan) for d in window]
+    if not np.isfinite(adj).all() or max(adj) / min(adj) > 1.02:
+        return []                                      # stock split: the contract's symbol and size change
+    T = n / 252
+    iv = implied(mid, S, K, T, call)
+    if iv is None:
+        return []
+    path = [b for b in bars if day < b[0] < exp and "09:30" <= b[1] < "16:00"]
+    start = [k for k, b in enumerate(path) if b[0] == days[i0 + 1] and "10:00" <= b[1] <= "11:30"]
+    if not start:
+        return []                                      # nothing traded in the entry window: no fill
+    path = path[start[0]:]
+    buy = path[0][2] + half(path[0][2])
+    if buy * 100 > budget_cap:
+        return []
+    row = dict(day=day, sym=sym, type="CALL" if call else "PUT", strike=K, exp=exp, dte=(pd.Timestamp(exp) - pd.Timestamp(day)).days,
+               iv=iv, forecast=vol_for(vols, n), buy=buy)
+    out = []
+    for plan, (share, tgt, stp) in PLANS.items():
+        last = days[min(i0 + max(2, int(round(n * share))), i1 - 1)]
+        sell = None
+        got = None
+        for k, b in enumerate(path):
+            if b[0] > last or (b[0] == last and b[1] > "14:00"):
+                break
+            got = b
+            o, h, lo_ = b[2] - half(b[2]), b[3] - half(b[3]), b[4] - half(b[4])
+            if k and stp and o <= buy * stp or k and tgt and o >= buy * tgt:
+                sell = o                               # gapped through: filled at the open
+            elif stp and lo_ <= buy * stp:
+                sell = buy * stp                       # also when the target was touched in the same bar
+            elif tgt and h >= buy * tgt:
+                sell = buy * tgt
+            if sell is not None:
+                last = b[0]
+                break
+        if sell is None:
+            q = got[5]
+            if got[0] != last:                         # no trade on the exit day: never use a stale high price
+                q = min(q, bs(px[sym][last], K, (i1 - pos[last]) / 252, iv, call))
+            sell = max(0.0, q - half(q))
+        pnl = (sell - buy) * 100 - FEES
+        out.append(dict(row, plan=plan, exit=last, sell=sell, pnl=pnl, roi=pnl / (buy * 100)))
+    return out
+
+
+def collect():
+    """Downloads (or reloads from disk) everything. Returns shared data, the signal-day option chain, and a stream of (contract, bars)."""
+    # contracts are pre-selected with ML 7's saved forecasts when present, so earlier downloads are reused
+    f = load(CACHE / "ml_v7_past_forecasts.pkl")
+    if f is None or "vol5" not in f:
+        f = load(OOF_FILE)
+    f = f[f.date >= FIRST]
+    ks = [int(c[3:]) for c in f.columns if c.startswith("vol") and c[3:].isdigit()]
+    fc = {(d, s): dict(zip(ks, v)) for d, s, v in zip(f.date.dt.strftime("%Y-%m-%d"), f.sym, f[[f"vol{k}" for k in ks]].to_numpy())}
+    px, split = closes("raw"), closes("split")
+    days = sorted(set().union(*[set(v) for v in px.values()]))[:-1]      # the last day may be unfinished
+    pos = {d: i for i, d in enumerate(days)}
+    s = pd.Series(days, index=pd.to_datetime(days))
+    signal = s.groupby(s.index.to_period("W")).last().tolist()
+    cands = candidates(px, days, signal, fc)
+    by = {}
+    for day, occ in cands:
+        by.setdefault(day, []).append(occ)
+    nxt = lambda d: (pd.Timestamp(d) + timedelta(days=1)).strftime("%Y-%m-%d")
+    jobs = [("1Day", d, nxt(d), tuple(o[i:i + 100])) for d, o in by.items() for i in range(0, len(o), 100)]
+    print(f"Part 1 of 2: which of {len(cands):,} possible contracts really traded, {days[0]} to {days[-1]}")
+    live, chain = [], []
+    for job, res in run_jobs("checked", jobs):
+        for occ, bars in res.items():
+            for b in bars:
+                if b[0] == job[1]:
+                    chain.append((job[1], occ, b[5], b[6]))
+                if b[0] == job[1] and b[6] >= MIN_VOLUME and min_contract_price * 0.9 <= b[5] <= budget_cap / 100 * 1.1:
+                    c = cands[(job[1], occ)]
+                    live.append((job[1], c["sym"], c["exp"], c["call"], -b[6], occ))
+    live = pd.DataFrame(live, columns=["day", "sym", "exp", "call", "v", "occ"])
+    if live.empty:
+        raise SystemExit("No past option prices came back. Check that your Alpaca plan includes historical options data.")
+    live = live.sort_values(["day", "sym", "exp", "call", "v", "occ"]).groupby(["day", "sym", "exp", "call"]).head(3)       # the 3 busiest of each
+    jobs = []
+    for (day, exp), g in live.groupby(["day", "exp"]):
+        o = g.occ.tolist()
+        jobs += [("30Min", day, exp, tuple(o[i:i + 40])) for i in range(0, len(o), 40)]
+    print(f"Part 2 of 2: price history of {len(live):,} contracts")
+
+    def stream():
+        for job, res in run_jobs("downloaded", jobs):
+            for occ, bars in res.items():
+                yield occ, cands[(job[1], occ)], bars
+
+    return dict(px=px, split=split, days=days, pos=pos, fc=fc, cands=cands, chain=chain), stream()
+
+
+def greeks(S, K, T, v, call):
+    q = v * math.sqrt(T)
+    d1 = (math.log(S / K) + (RATE + v * v / 2) * T) / q
+    d2, pdf = d1 - q, math.exp(-d1 * d1 / 2) / math.sqrt(2 * math.pi)
+    disc = K * math.exp(-RATE * T)
+    delta = cdf(d1) if call else cdf(d1) - 1
+    theta = -S * pdf * v / (2 * math.sqrt(T)) - (RATE * disc * cdf(d2) if call else -RATE * disc * cdf(-d2))
+    rho = T * disc * (cdf(d2) if call else -cdf(-d2))
+    return delta, pdf / (S * q), theta / 252, S * pdf * math.sqrt(T) / 100, rho / 100
+
+
+def black_scholes(S, K, T, mid, ml7, yz, call):
+    """Fair price vs market price, and the model's odds, using forecast volatility instead of the market's own."""
+    def prob(level):                                   # chance the stock ends beyond this level
+        d2 = (math.log(S / level) + (RATE - ml7 * ml7 / 2) * T) / (ml7 * math.sqrt(T))
+        return cdf(d2) if call else cdf(-d2)
+    fair = lambda v: math.log(max(bs(S, K, T, v, call), 0.01) / mid)
+    even = K + mid if call else max(K - mid, 0.01)
+    return dict(bs_vs_price=fair(ml7), bs_vs_price_yz=fair(yz) if yz and yz > 0 else float("nan"), bs_prob_itm=prob(K), bs_prob_profit=prob(even))
+
+
+def chain_signals(x):
+    """Per stock and expiration on each signal day: typical IV, call/put IV gap, near/far gap, put/call volume, IV rank."""
+    rows = []
+    for day, occ, close, vol in x["chain"]:
+        c = x["cands"][(day, occ)]
+        n = x["pos"][c["exp"]] - x["pos"][day]
+        if vol < 5 or n < 2:
+            continue
+        iv = implied(close, c["spot"], c["strike"], n / 252, c["call"])
+        if iv:
+            rows.append((day, c["sym"], c["exp"], c["call"], iv, vol))
+    d = pd.DataFrame(rows, columns=["day", "sym", "exp", "call", "iv", "vol"])
+    e = d.groupby(["day", "sym", "exp"]).agg(chain_iv=("iv", "median")).join(
+        d.pivot_table(index=["day", "sym", "exp"], columns="call", values="iv", aggfunc="median").reindex(columns=[False, True]).rename(columns={False: "p", True: "c"}))
+    e["put_call_iv"] = np.log(e.p / e.c)
+    e = e.reset_index().sort_values(["day", "sym", "exp"])
+    g = e.groupby(["day", "sym"]).chain_iv
+    e["near_far_iv"] = np.log(g.transform("first") / g.transform("last"))
+    w = d.groupby(["day", "sym"]).apply(lambda z: pd.Series(dict(
+        put_call_volume=math.log((z.vol[~z.call.astype(bool)].sum() + 50) / (z.vol[z.call.astype(bool)].sum() + 50)), stock_iv=z.iv.median())), include_groups=False).reset_index()
+    w["iv_rank"] = w.sort_values("day").groupby("sym").stock_iv.transform(lambda z: z.rolling(27, min_periods=9).rank(pct=True))
+    return e.set_index(["day", "sym", "exp"])[["chain_iv", "put_call_iv", "near_far_iv"]].to_dict("index"), w.set_index(["day", "sym"]).to_dict("index")
+
+
+def option_trades(job):
+    """Unusual option activity on the signal day, from every trade: dollars, sweeps, blocks, multi-leg share, up-tick buying."""
+    day, syms, cond = job
+    f = STORE9 / ("uoa_" + hashlib.md5(repr((day, syms)).encode()).hexdigest() + ".pkl")
+    out = load(f)
+    if out is not None:
+        return out
+    acc, tok, words, kind = {}, None, dict(cond), {}
+    p = {"symbols": ",".join(syms), "start": day, "end": (pd.Timestamp(day) + timedelta(days=1)).strftime("%Y-%m-%d"), "limit": 10000}
+    while True:
+        j = get("/v1beta1/options/trades", dict(p, page_token=tok) if tok else p)
+        for s, tr in (j.get("trades") or {}).items():
+            a = acc.setdefault(s, [0.0, 0, 0, 0.0, 0.0, 0, 0, 0.0, 0])       # dollars, sweeps, trades, multi-leg $, signed $, size, blocks, last price, last sign
+            for q in tr:
+                usd, c = q["p"] * q["s"] * 100, q.get("c") or ""
+                c = tuple(c) if isinstance(c, list) else (c,)
+                if c not in kind:
+                    desc = " ".join(words.get(k, "") for k in c)
+                    kind[c] = any(w in desc for w in ("spread", "straddle", "combo", "multi")), any(w in desc for w in ("intermarket", "sweep", "iso"))
+                multi, sweep = kind[c]
+                a[2] += 1
+                a[5] += q["s"]
+                sign = 1 if q["p"] > a[7] else -1 if q["p"] < a[7] else a[8]
+                if a[7]:
+                    a[4] += sign * usd
+                a[7], a[8] = q["p"], sign
+                if multi:
+                    a[3] += usd
+                    continue
+                a[0] += usd
+                a[1] += bool(sweep and (q["s"] >= 25 or usd >= 25000))
+                a[6] += usd >= 50000
+        tok = j.get("next_page_token")
+        if not tok:
+            break
+    out = {s: tuple(a[:7]) for s, a in acc.items()}
+    save(out, f)
+    return out
+
+
+def morning_quotes(need):
+    """The stock's best bid and ask at 10:00 AM on each entry day."""
+    f = STORE9 / "nbbo.pkl"
+    have = load(f, {})
+
+    def one(k):
+        s, d = k
+        t = pd.Timestamp(f"{d} 10:00", tz="America/New_York").tz_convert("UTC").strftime("%Y-%m-%dT%H:%M:%SZ")
+        q = (get("/v2/stocks/quotes", {"symbols": s, "start": t, "limit": 1, "feed": "sip"}).get("quotes") or {}).get(s) or [{}]
+        return q[0].get("bp", 0), q[0].get("ap", 0), q[0].get("bs", 0), q[0].get("as", 0)
+    todo = [k for k in need if k not in have]
+    if todo:
+        have.update(parallel("stock bid/ask at entry", one, todo))
+        save(have, f)
+    return have
+
+
+OPTION = ["iv", "delta", "gamma_move", "theta_pct", "vega_pct", "rho_pct", "z", "touch", "otm_pct", "breakeven_pct", "dte", "log_price", "log_volume", "vs_opt_vwap", "opt_range",
+          "iv_vs_ml7", "iv_vs_ml9", "iv_vs_yz", "iv_vs_chain", "iv_rank", "put_call_iv", "near_far_iv", "put_call_volume", "bs_vs_price", "bs_vs_price_yz", "bs_prob_itm", "bs_prob_profit",
+          "uoa_usd", "uoa_sweeps", "uoa_blocks", "uoa_multileg", "uoa_buying", "opt_trade_size", "earnings_inside", "exdiv_inside"]
+MORNING = ["m_gap", "m_pm_range", "m_pm_volume", "m_orb", "m_orb_range", "m_vs_vwap", "m_rvol", "m_spy", "m_qqq", "m_trigger", "m_news", "m_vader", "m_nbbo_spread", "m_nbbo_imbalance"]
+OLD8 = ["iv", "delta", "gamma_move", "theta_pct", "vega_pct", "rho_pct", "z", "dte", "log_price", "log_volume", "vs_opt_vwap", "iv_vs_ml7", "iv_vs_yz", "iv_vs_chain", "iv_rank", "put_call_iv",
+        "near_far_iv", "put_call_volume", "bs_vs_price", "bs_vs_price_yz", "bs_prob_itm", "bs_prob_profit", "call", "ml9_vol", "s_yz", "s_r5", "s_r21", "s_rsi", "s_volz", "s_s50",
+        "m_gap", "m_orb", "m_orb_range", "m_rvol", "m_vs_vwap", "m_spy", "m_qqq"]
+
+
+def build_contracts(P, x, X, fe):
+    c9, contracts = collect()
+    days, pos = c9["days"], c9["pos"]
+    kept = []
+    for occ, c, bars in contracts:
+        r = trade(c, bars, days, pos, c9["px"], c9["split"], c9["fc"][(c["day"], c["sym"])])
+        if r:
+            today = [b for b in bars if b[0] == c["day"] and b[1] < "16:00"]
+            kept.append((occ, c, r, today))
+    if not kept:
+        raise SystemExit("No contract had enough trades to learn from.")
+    print("Building contract signals...", flush=True)
+    by_exp, by_stock = chain_signals(c9)
+    uoa = {}
+    if USE_OPTION_TRADES:
+        try:
+            cond = tuple(sorted((str(k), str(v).lower()) for k, v in get("/v1beta1/options/meta/conditions/trade", {}).items()))
+            per = {}
+            for occ, c, _, _ in kept:
+                per.setdefault(c["day"], set()).add(occ)
+            jobs = [(d, tuple(sorted(o)[i:i + 25]), cond) for d, o in per.items() for i in range(0, len(o), 25)]
+            for (d, _, _), part in parallel("past option trades (sweeps, blocks)", option_trades, jobs).items():
+                uoa.update({(d, s): v for s, v in part.items()})
+        except Unavailable as e:
+            print(f"  option trades skipped: {e}")
+    nxt = {d: days[pos[d] + 1] for d in {c["day"] for _, c, _, _ in kept}}
+    nbbo = morning_quotes(sorted({(c["sym"], nxt[c["day"]]) for _, c, _, _ in kept}))
+    oof = load(OOF_FILE)
+    oof = oof[oof.date >= FIRST]
+    ml9 = {(d, s): (dict(zip(HOLDS, v)), u) for d, s, v, u in zip(oof.date.dt.strftime("%Y-%m-%d"), oof.sym, oof[[f"vol{k}" for k in HOLDS]].to_numpy(), oof.dp)}
+    S = X[(X.date >= FIRST) & X.sym.isin(TICKERS)]
+    stock = {(d, s): row for d, s, row in zip(S.date.dt.strftime("%Y-%m-%d"), S.sym, S[fe].to_numpy())}
+    morn = morning_signals(P, x)
+    signed = np.array([f in SIGNED for f in fe])
+    nan, rows = float("nan"), []
+    for occ, c, res, today in kept:
+        day, sym, S0, K, call = c["day"], c["sym"], c["spot"], c["strike"], c["call"]
+        s = stock.get((day, sym))
+        if s is None or (day, sym) not in ml9:
+            continue                                               # untracked ticker or no forecast yet
+        mid, vol = today[-1][5], sum(b[6] for b in today)
+        n = pos[c["exp"]] - pos[day]
+        T, sgn = n / 252, 1 if call else -1
+        iv, ml7 = res[0]["iv"], res[0]["forecast"]
+        v9, up = vol_for(ml9[(day, sym)][0], n), ml9[(day, sym)][1]
+        st = dict(zip(fe, s))
+        yz = math.exp(st["yz"]) if st.get("yz", nan) == st.get("yz", nan) else nan
+        de, ga, th, ve, rh = greeks(S0, K, T, iv, call)
+        ce, cs, u = by_exp.get((day, sym, c["exp"]), {}), by_stock.get((day, sym), {}), uoa.get((day, occ))
+        dte, m = res[0]["dte"], morn.get((sym, nxt[day]), {})
+        q = nbbo.get((sym, nxt[day])) or (0, 0, 0, 0)
+        early = st.get("to_earn", nan)
+        f = dict(
+            iv=iv, delta=abs(de), gamma_move=ga * (S0 * iv / 252 ** 0.5) ** 2 / mid, theta_pct=th / mid, vega_pct=ve / mid, rho_pct=abs(rh) / mid,
+            z=sgn * math.log(K / S0) / (iv * T ** 0.5), touch=min(1.0, 2 * cdf(-abs(math.log(K / S0)) / (iv * T ** 0.5))), otm_pct=sgn * (K / S0 - 1),
+            breakeven_pct=sgn * ((K + sgn * mid) / S0 - 1) / (v9 * T ** 0.5), log_price=math.log(mid), log_volume=math.log(vol),
+            vs_opt_vwap=math.log(mid / (sum(b[5] * b[6] for b in today) / vol)), opt_range=math.log(max(b[3] for b in today) / max(min(b[4] for b in today), 0.01)),
+            iv_vs_ml7=math.log(iv / ml7), iv_vs_ml9=math.log(iv / v9), iv_vs_yz=math.log(iv / yz) if yz == yz else nan, iv_vs_chain=math.log(iv / ce["chain_iv"]) if ce else nan,
+            iv_rank=cs.get("iv_rank", nan), put_call_iv=sgn * ce.get("put_call_iv", nan), near_far_iv=ce.get("near_far_iv", nan), put_call_volume=sgn * cs.get("put_call_volume", nan),
+            uoa_usd=math.log1p(u[0]) if u else nan, uoa_sweeps=math.log1p(u[1]) if u else nan, uoa_blocks=math.log1p(u[6]) if u else nan,
+            uoa_multileg=u[3] / (u[0] + u[3] + 1) if u else nan, uoa_buying=u[4] / (u[0] + u[3] + 1) if u else nan, opt_trade_size=math.log(u[5] / u[2]) if u and u[2] else nan,
+            earnings_inside=float(early <= dte) if early == early else 0.0, exdiv_inside=float(call and st.get("to_exdiv", 60) <= dte),
+            call=float(call), ml9_vol=v9, ml9_up=sgn * (up - 0.5),
+            m_nbbo_spread=math.log(q[1] / q[0]) if q[1] > q[0] > 0 else nan, m_nbbo_imbalance=sgn * (q[2] / (q[2] + q[3]) - 0.5) if q[2] + q[3] else nan)
+        f.update(black_scholes(S0, K, T, mid, v9, yz, call))
+        f.update({k: v * sgn if k in ("m_gap", "m_orb", "m_vs_vwap", "m_spy", "m_qqq", "m_vader") else v for k, v in m.items() if k not in ("up_trigger", "down_trigger")})
+        f["m_trigger"] = m.get("up_trigger" if call else "down_trigger", nan)
+        f.update({"s_" + k: v for k, v in zip(fe, np.where(signed, s * sgn, s))})
+        rows += [dict(r, contract=occ, **f) for r in res]
+    if not rows:
+        raise SystemExit("No contract could be matched with a stock forecast.")
+    t = pd.DataFrame(rows).replace([np.inf, -np.inf], np.nan)
+    for k in OPTION + MORNING:
+        if k not in t:
+            t[k] = np.nan
+    return t
+
+
+def morning_signals(P, x):
+    """What the scanner shows at 10:00 AM: gap, pre-market, opening range, VWAP, volume, SPY/QQQ, price trigger, overnight news."""
+    C = P["close"]
+    sd = np.log(C).diff().rolling(63).std().shift()
+    M = dict(m_gap=np.log(P["open"] / C.shift()) / sd, m_pm_range=np.log(x["pm_h"] / x["pm_l"]) / sd, m_pm_volume=np.log(x["pm_share"] * P["volume"] + 1) - np.log(P["volume"].shift().rolling(20).mean()),
+             m_orb=np.log(x["px10"] / x["o"]) / sd, m_orb_range=np.log(x["orb_h"] / x["orb_l"]) / sd, m_vs_vwap=np.log(x["px10"] / x["vwap10"]) / sd,
+             m_rvol=np.log(x["vol10"] / x["vol10"].shift().rolling(20, min_periods=5).mean()),
+             up_trigger=np.log(x["px10"] / np.maximum(x["orb_h"], x["vwap10"])) / sd, down_trigger=np.log(np.minimum(x["orb_l"], x["vwap10"]) / x["px10"]) / sd)
+    for m in ("SPY", "QQQ"):
+        if m in C.columns:
+            s = M["m_vs_vwap"][m]
+            M["m_" + m.lower()] = pd.DataFrame(np.repeat(s.to_numpy()[:, None], C.shape[1], 1), index=C.index, columns=C.columns)
+    if x["news"] is not None:
+        M["m_news"], M["m_vader"] = np.log1p(x["news"]["night_n"]), x["news"]["night_s"] / (x["news"]["night_n"] + 1)
+    keep = [s for s in TICKERS if s in C.columns]
+    out = {}
+    for name, a in M.items():
+        a = a.loc[a.index >= FIRST, keep]
+        d = a.index.strftime("%Y-%m-%d")
+        for s in keep:
+            for day, v in zip(d, a[s].to_numpy()):
+                out.setdefault((s, day), {})[name] = float(v)
+    return out
+
+
+def bounds(t, n=3000, block=6):
+    """90% range for the average return. Six-week blocks are resampled, because these trades overlap for weeks."""
+    w = t.groupby("day").roi.agg(["sum", "size"]).to_numpy()
+    m = len(w)
+    rng = np.random.default_rng(0)
+    ix = (rng.integers(0, m, (n, math.ceil(m / block)))[:, :, None] + np.arange(block)).reshape(n, -1)[:, :m] % m
+    b = w[:, 0][ix].sum(1) / w[:, 1][ix].sum(1)
+    return np.percentile(b, [5, 95])
+
+
+def show(name, t):
+    if len(t) < 50 or t.day.nunique() < 20:
+        print(f"  {name:44s} {len(t):6d} trades: too few")
+        return None
+    lo, hi = bounds(t)
+    print(f"  {name:44s} {len(t):6d} trades | win {(t.pnl > 0).mean():4.0%} | avg ${t.pnl.mean():+7.2f} | return {t.roi.mean():+6.1%} ({lo:+.0%} to {hi:+.0%})")
+    return dict(trades=len(t), win=float((t.pnl > 0).mean()), usd=float(t.pnl.mean()), roi=float(t.roi.mean()), lo=float(lo), hi=float(hi))
+
+
+def fit_score(tr, te, cols):
+    """Learns which contracts beat the others of the same week and side, so one good or bad week cannot dominate."""
+    y = tr.roi.clip(-1, 3)
+    g = y.groupby([tr.day, tr.type])
+    y = y - g.transform("mean")
+    w = 1 / tr.groupby("day").roi.transform("size")
+    w = w / w.mean()
+    lin = make_pipeline(SimpleImputer(strategy="median", keep_empty_features=True), StandardScaler(), Ridge(300))
+    lin.fit(tr[cols], y, ridge__sample_weight=w)
+    a = lin.predict(te[cols])
+    b = np.mean([HistGradientBoostingRegressor(max_iter=80, learning_rate=0.04, max_leaf_nodes=8, min_samples_leaf=300, l2_regularization=50,
+                                               max_features=0.5, random_state=s).fit(tr[cols], y, sample_weight=w).predict(te[cols]) for s in range(SEEDS)], axis=0)
+    return (a + b) / 2
+
+
+def walk_forward(t, sets):
+    weeks = sorted(t.day.unique())
+    if len(weeks) < FIRST_TRAIN_WEEKS + 40:
+        raise SystemExit(f"Only {len(weeks)} weeks of option history: need at least {FIRST_TRAIN_WEEKS + 40}.")
+    out = []
+    for i in range(FIRST_TRAIN_WEEKS, len(weeks), BLOCK_WEEKS):
+        block = weeks[i:i + BLOCK_WEEKS]
+        for plan in PLANS:
+            p = t[t.plan == plan]
+            tr, te = p[p.exit < block[0]], p[p.day.isin(block)].copy()     # train only on trades already closed
+            if te.empty or len(tr) < 1000:
+                continue
+            for name, cols in sets.items():
+                te[name] = fit_score(tr, te, cols)
+            out.append(te)
+        print(f"  scored {block[0]} to {block[-1]}", flush=True)
+    if not out:
+        raise SystemExit("Not enough finished trades to train on.")
+    return pd.concat(out)
+
+
+def top(t, score):
+    return t[score].groupby(t.day).rank(pct=True, method="first") > 1 - TOP
+
+
+def ranking(t, score):
+    """Extra return of the top 20% over all contracts the same week, averaged over the exit plans. Also its t-value (6-week blocks)."""
+    k = t[score].groupby([t.day, t.plan]).rank(pct=True, method="first") > 1 - TOP
+    c = (t[k].groupby(["day", "plan"]).roi.mean() - t.groupby(["day", "plan"]).roi.mean()).groupby("day").mean().dropna()
+    if len(c) < 24:
+        return float(c.mean()) if len(c) else 0.0, 0.0
+    b = c.groupby(np.arange(len(c)) // 6).mean()
+    return float(c.mean()), float(b.mean() / (b.std() / math.sqrt(len(b))))
+
+
+def gap_bounds(a, b):
+    """90% range for (average return of a) minus (average return of b), resampling the same six-week blocks for both."""
+    w = pd.concat([a.groupby("day").roi.agg(["sum", "size"]), b.groupby("day").roi.agg(["sum", "size"])], axis=1).fillna(0).to_numpy()
+    m, n = len(w), 3000
+    ix = (np.random.default_rng(0).integers(0, m, (n, math.ceil(m / 6)))[:, :, None] + np.arange(6)).reshape(n, -1)[:, :m] % m
+    s = w[ix].sum(1)
+    return np.percentile(s[:, 0] / s[:, 1] - s[:, 2] / s[:, 3], [5, 95])
+
+
+def judge(o, cut):
+    dev, fin = o[(o.day < cut) & (o.exit < cut)], o[o.day >= cut]
+    names = {"ml7": "ML 7 (forecast vs IV)", "ml9v": "ML 9 forecast vs IV", "ml8": "ML 8 inputs", "ml9": "ML 9, every metric"}
+    print(f"\n=== EXTRA RETURN OF EACH MODEL'S TOP 20% OVER ALL CONTRACTS (t above 2 in BOTH columns is convincing) ===\n  {'':28s} {'before ' + cut:>24s} {cut + ' on':>24s}")
+    rk = {}
+    for k, nm in names.items():
+        a, b = ranking(dev, k), ranking(fin, k)
+        rk[k] = dict(early=a, late=b)
+        print(f"  {nm:28s} {a[0]:+12.1%} (t {a[1]:+.1f}) {b[0]:+15.1%} (t {b[1]:+.1f})")
+    print(f"\n=== STEP 1: CHOOSE, on trades finished before {cut} ({SPREAD:.0%} spread and fees included) ===")
+    best = None
+    for r, (a, b) in RANGES.items():
+        for plan in PLANS:
+            d = dev[dev.dte.between(a, b) & (dev.plan == plan)]
+            if d.empty:
+                continue
+            s = show(f"{r}, {plan}", d[top(d, "ml9")])
+            if s and s["roi"] > 0 and s["usd"] > 0 and (best is None or s["lo"] > best[2]["lo"]):
+                best = (r, plan, s)
+    if best is None:
+        print("\n=== ML 9 RESULT: FAILED ===\nNo choice made money even on the dates used for choosing, so the final check was not run.")
+        return dict(verdict="failed", ranking=rk, cut=cut)
+    r, plan, s = best
+    a, b = RANGES[r]
+    f = fin[fin.dte.between(a, b) & (fin.plan == plan)]
+    print(f"\n=== STEP 2: ONE FINAL CHECK, {cut} on: {r}, {plan} ===")
+    f9, f8 = f[top(f, "ml9")], f[top(f, "ml8")]
+    x = show("ML 9's top 20%  (decides)", f9)
+    show("ML 8 inputs' top 20%", f8)
+    show("everything", f)
+    v = "untested" if x is None else "passed" if x["lo"] > 0 and x["usd"] > 0 else "failed"
+    out = dict(verdict=v, cut=cut, dte=r, plan=plan, chosen_on=s, final=x, ranking=rk)
+    if x:
+        lo, hi = gap_bounds(f9, f8)
+        out["vs_ml8"] = [float(lo), float(hi)]
+        say = "better" if lo > 0 else "worse" if hi < 0 else "no proven difference"
+        print(f"  ML 9 minus ML 8 inputs: {f9.roi.mean() - f8.roi.mean():+.1%} ({lo:+.0%} to {hi:+.0%}) -> {say}")
+    print("\n=== ML 9 RESULT: " + {"passed": "PASSED ===\nOn past data only. Next step: paper trade exactly this rule.",
+                                  "failed": "FAILED ===\nNot reliably profitable. Do not trade it.",
+                                  "untested": "NOT ENOUGH TRADES ==="}[v])
+    return out
+
+
+def part_b(P, x, X, fe):
+    print("\nPART B: option contracts", flush=True)
+    t = build_contracts(P, x, X, fe)
+    t["ml7"], t["ml9v"] = -t.iv_vs_ml7, -t.iv_vs_ml9
+    every = OPTION + MORNING + ["call", "ml9_vol", "ml9_up"] + ["s_" + f for f in fe]
+    print(f"{t.contract.nunique():,} contracts, {len(t) // len(PLANS):,} trades, {t.day.min()} to {t.day.max()}, {len(every)} inputs. Training...", flush=True)
+    coverage(t, fe)
+    weeks = sorted(t.day.unique())
+    o = walk_forward(t, {"ml8": [f for f in OLD8 if f in t], "ml9": every})
+    out = judge(o, weeks[int(len(weeks) * 0.6)])
+    o.to_csv("ml_v9_trades.csv", index=False)
+    Path("ml_v9_result.json").write_text(json.dumps(out, indent=2))
+
+
+# ================================================================ which report metrics are used
+REPORT = [("Delta / Gamma / Theta / Vega / Rho", ["delta", "gamma_move", "theta_pct", "vega_pct", "rho_pct"]), ("Implied volatility, IV/RV, YZ", ["iv", "iv_vs_yz", "s_yz"]),
+          ("IV skew, IV rank, near/far IV", ["put_call_iv", "iv_rank", "near_far_iv"]), ("Black-Scholes price and odds", ["bs_vs_price", "bs_prob_itm", "bs_prob_profit"]),
+          ("Touch odds, % OTM, breakeven", ["touch", "otm_pct", "breakeven_pct"]), ("P/C volume", ["put_call_volume"]), ("Option volume, OptVWAP", ["log_volume", "vs_opt_vwap"]),
+          ("UOA dollars, sweeps, blocks", ["uoa_usd", "uoa_sweeps", "uoa_blocks"]), ("Days to expiration", ["dte"]), ("Earnings inside the trade (estimated date)", ["s_to_earn", "earnings_inside"]),
+          ("Ex-dividend risk", ["s_to_exdiv", "exdiv_inside"]), ("RSI(14), RVOL", ["s_rsi", "s_volz", "m_rvol"]), ("15-min ORB, session VWAP", ["m_orb", "m_orb_range", "m_vs_vwap", "s_orb_break"]),
+          ("Price trigger, prior day high/low", ["m_trigger", "s_vs_pdh", "s_vs_pdl"]), ("SPY / QQQ alignment", ["m_spy", "m_qqq", "s_spy_sma20"]),
+          ("Overnight gap, pre-market range", ["m_gap", "m_pm_range", "m_pm_volume"]), ("After-hours range", ["s_ah_range", "s_ah_move"]), ("Stock bid/ask spread and imbalance", ["m_nbbo_spread", "m_nbbo_imbalance"]),
+          ("Closing auction (MOC), trade surge", ["s_moc", "s_trade_surge"]), ("Screener movers / most active", ["s_mover_rank", "s_active_rank"]),
+          ("VADER news sentiment (Alpaca/Benzinga)", ["s_vader1", "s_vader5", "m_vader"]), ("Synthetic VIX, trend regime", ["s_vix", "s_trend_eff"]), ("Bitcoin risk proxy", ["s_btc1", "s_btc5"]),
+          ("All 24 of the old model's inputs", ["s_macd", "s_ema9_21", "s_bb_width", "s_atr_pct", "s_sma10", "s_hi20", "s_rs_spy5"])]
+NO_HISTORY = "open interest, P/C OI, Vol/OI, VCO, option bid/ask depth, real option spread, quote age, penny tick (record them daily with --record); " \
+             "Yahoo, Google, Bing, Reddit, Seeking Alpha and StockTwits sentiment (no archive); Global Stock v3 (your account gets a 403)"
+
+
+def coverage(t, fe):
+    print("\n=== REPORT METRICS USED (share of trades with real data) ===")
+    for name, cols in REPORT:
+        have = [t[c].notna().mean() if c in t else 0.0 for c in cols]
+        print(f"  {name:44s} {np.mean(have):5.0%}" + ("" if min(have) > 0 else "   missing: " + ", ".join(c for c, h in zip(cols, have) if h == 0)))
+    print("  Not usable for training, no history on Alpaca: " + NO_HISTORY)
+
+
+def record():
+    """Saves today's live-only metrics. After several months these can be trained on too."""
+    LOG.mkdir(parents=True, exist_ok=True)
+    now = datetime.now(ET)
+    lo, hi = ((now + timedelta(days=d)).strftime("%Y-%m-%d") for d in (min_dte, max_dte))
+
+    def one(sym):
+        oi, tok = {}, None
+        while True:
+            p = {"underlying_symbols": sym, "status": "active", "expiration_date_gte": lo, "expiration_date_lte": hi, "limit": 1000}
+            j = get("/v2/options/contracts", dict(p, page_token=tok) if tok else p, base="https://api.alpaca.markets")
+            oi.update({c["symbol"]: (c.get("open_interest"), c.get("open_interest_date"), c.get("ppind")) for c in j.get("option_contracts") or []})
+            tok = j.get("next_page_token")
+            if not tok:
+                break
+        rows, tok = [], None
+        while True:
+            p = {"feed": "opra", "limit": 1000, "expiration_date_gte": lo, "expiration_date_lte": hi}
+            j = get(f"/v1beta1/options/snapshots/{sym}", dict(p, page_token=tok) if tok else p)
+            for occ, s in (j.get("snapshots") or {}).items():
+                q, g, d = s.get("latestQuote") or {}, s.get("greeks") or {}, s.get("dailyBar") or {}
+                rows.append((sym, occ, q.get("bp"), q.get("ap"), q.get("bs"), q.get("as"), q.get("t"), s.get("impliedVolatility"), g.get("delta"), g.get("gamma"), g.get("theta"), g.get("vega"), g.get("rho"),
+                             d.get("v"), d.get("vw"), d.get("n"), *oi.get(occ, (None, None, None))))
+            tok = j.get("next_page_token")
+            if not tok:
+                return rows
+    got = parallel("live option chains", one, list(TICKERS))
+    d = pd.DataFrame([r for v in got.values() for r in v], columns="sym contract bid ask bid_size ask_size quote_time iv delta gamma theta vega rho volume opt_vwap trades open_interest oi_date penny".split())
+    if d.empty:
+        raise SystemExit("Nothing recorded: no live option data came back.")
+    f = LOG / f"{now:%Y%m%d_%H%M}.pkl"
+    d.to_pickle(f)
+    print(f"Recorded {len(d):,} contracts -> {f}. Days recorded so far: {len({p.name[:8] for p in LOG.glob('*.pkl')})}")
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    t0 = time.time()
+    load_env()
+    if not os.environ.get("ALPACA_API_KEY") or not os.environ.get("ALPACA_SECRET_KEY"):
+        raise SystemExit("Set ALPACA_API_KEY and ALPACA_SECRET_KEY in this terminal, or in a .env file in this folder.")
+    for d in (STORE, STORE9):
+        d.mkdir(parents=True, exist_ok=True)
+    if "--record" in argv:
+        return record()
+    try:
+        a = part_a("--retest" in argv)
+        if "--stock" not in argv:
+            part_b(*a)
+    except Unavailable as e:
+        raise SystemExit(f"Alpaca did not supply required data: {e}")
+    print(f"\nDone in {(time.time() - t0) / 60:.1f} minutes.")
+
+
+if __name__ == "__main__":
+    main()
