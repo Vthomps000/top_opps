@@ -4,6 +4,7 @@ One self-contained file. Needs only your Alpaca keys (environment or .env in thi
     python ml_v10.py             train, test and save forecasts for the scanner (first run downloads a lot, then it is saved)
     python ml_v10.py --stock     stock part only (faster; enough for the daily refresh)
     python ml_v10.py --retest    repeat the weekly accuracy test now
+    python ml_v10.py --history         show how many days of your own saved scanner data you have, metric by metric
     python ml_v10.py --record    save today's live-only metrics (open interest, depth, real spreads, Greeks) for future training
 
 PART A, stock model, 2019 to today, about 140 tickers. New in ML 10: more volatility inputs, the real VIX, and a blend of
@@ -48,6 +49,7 @@ HOLDS = (1, 2, 5, 10, 20)
 FIRST_TEST = 500
 TEST_BLOCK = 252
 RETEST_DAYS = 7
+MIN_SAVED_DAYS = 120         # saved scanner metrics are tested only after this many trading days
 SPREAD = 0.06
 FEES = 1.30
 CHEAPEST = 0.20
@@ -885,6 +887,221 @@ def odds(p, t):
     return 0.5
 
 
+# ================================================================ your own saved scanner history
+SAVED = {"pc_oi": "P/C open interest", "oi_total": "Open interest", "oi_near": "Share of OI within 21 days", "oi_change": "Change in open interest", "vol_oi": "Volume / OI",
+         "vco": "VCO confirmed share", "spread": "Option bid/ask spread", "depth": "Option depth", "depth_tilt": "Bid vs ask depth", "quote_age": "Quote age",
+         "social": "Reddit + StockTwits sentiment", "social_n": "Reddit + StockTwits posts", "press": "Yahoo, Google, Bing, Seeking Alpha sentiment", "press_n": "Yahoo, Google, Bing, Seeking Alpha articles"}
+SESSIONS = ("premarket", "buy_at_open", "after_orb", "intraday", "curb", "after_hours")
+SOCIAL, PRESS = ("StockTwits", "Reddit"), ("Yahoo", "Google", "Bing", "Seeking")
+
+
+def stamp(name):
+    """(date, minutes after midnight) from a saved file's name."""
+    m = re.search(r"_(\d{8})(?:_(\d{6})(AM|PM)?|_(\d{4}))?(?=\.)", name)
+    if not m:
+        return None
+    try:
+        day = datetime.strptime(m[1], "%Y%m%d").strftime("%Y-%m-%d")
+        if m[2]:
+            t = datetime.strptime(m[2] + (m[3] or ""), "%I%M%S%p" if m[3] else "%H%M%S")
+        else:
+            t = datetime.strptime(m[4], "%H%M") if m[4] else None
+    except ValueError:
+        return None
+    return day, t.hour * 60 + t.minute if t else None
+
+
+def about(sym, headline, source, publisher):
+    """Search feeds match letters, not companies ("spy" finds Spy Kids): keep only items that name the ticker properly."""
+    if publisher in ("StockTwits Stream", "Seeking Alpha"):
+        return True
+    if re.search(rf"(?<![\w.])\$?{re.escape(sym)}(?![\w-])", headline):
+        return True
+    return len(sym) > 3 and sym.lower() not in headline.lower()
+
+
+def read_contracts(f):
+    """Open interest saved by the scanner: {ticker: metrics}"""
+    day = pd.Timestamp(stamp(f.name)[0])
+    got = {}
+    for occ, c in (json.loads(f.read_text()).get("contracts") or {}).items():
+        m = re.match(r"^([A-Z]+)(\d{6})([CP])\d{8}$", occ)
+        if m and c.get("open_interest"):
+            dte = (pd.Timestamp("20" + m[2]) - day).days
+            if 7 <= dte <= 45:                                      # the same slice, whichever scanner version saved it
+                g = got.setdefault(m[1], [0.0, 0.0, 0.0])
+                g[m[3] == "P"] += c["open_interest"]
+                g[2] += c["open_interest"] * (dte <= 21)
+    return {s: dict(pc_oi=math.log((p + 50) / (c + 50)), oi_total=math.log(c + p), oi_near=n / (c + p)) for s, (c, p, n) in got.items() if c + p > 0}
+
+
+def quote_metrics(d):
+    """Per-ticker medians from saved contract quotes."""
+    d = d.apply(lambda c: pd.to_numeric(c, errors="coerce") if c.name != "sym" else c)
+    d = d[(d.bid > 0) & (d.ask > d.bid)]
+    if d.empty:
+        return {}
+    real = d.oi > 0
+    d = d.assign(spread=(d.ask - d.bid) / ((d.ask + d.bid) / 2), depth=np.log1p(d.bs + d["as"]), depth_tilt=d.bs / (d.bs + d["as"]).replace(0, np.nan) - 0.5,
+                 vol_oi=np.log1p(d.vol / d.oi.where(real)), age=np.log1p(d.age.where(d.age >= 0)))
+    d["vco"] = ((d.vol >= d.oi) & real & (d.bs >= 10) & (d["as"] >= 10) & (d.penny > 0)).astype(float)
+    g = d.groupby("sym")
+    m = g[["spread", "depth", "depth_tilt", "vol_oi"]].median().join(g[["vco"]].mean()).join(g[["age"]].median()).rename(columns={"age": "quote_age"})
+    return {s: {k: float(v) for k, v in r.items() if v == v} for s, r in m.iterrows()}
+
+
+def read_quotes(f):
+    """The scanner's tickets CSV or a --record file. Only quotes taken while options were trading count."""
+    at = stamp(f.name)
+    if at[1] is None or not 585 <= at[1] < 960:
+        return {}
+    if f.suffix == ".csv":
+        d = pd.read_csv(f)
+        need = {"ticker": "sym", "bid": "bid", "ask": "ask", "bid_size": "bs", "ask_size": "as", "true_daily_vol": "vol", "open_interest": "oi", "quote_age_sec": "age", "ppind": "penny"}
+        if not {"ticker", "bid", "ask"} <= set(d.columns):
+            return {}
+        d = d.reindex(columns=list(need)).rename(columns=need)
+        d["penny"] = d.penny.astype(str).str.lower().eq("true").astype(float)
+        return quote_metrics(d)
+    d = pd.read_pickle(f)
+    day, mins = at
+    taken = pd.Timestamp(day) + pd.Timedelta(minutes=mins)
+    q = pd.to_datetime(d.quote_time, utc=True, errors="coerce", format="ISO8601").dt.tz_convert("America/New_York").dt.tz_localize(None)
+    x = pd.DataFrame(dict(sym=d.sym, bid=d.bid, ask=d.ask, bs=d.bid_size, **{"as": d.ask_size}, vol=d.volume, oi=d.open_interest, age=(taken - q).dt.total_seconds().clip(lower=0), penny=d.penny.eq(True).astype(float)))
+    out = quote_metrics(x)
+    side = d.contract.str.extract(r"([CP])\d{8}$")[0]
+    oi = pd.to_numeric(d.open_interest, errors="coerce").fillna(0)
+    for s, g in oi.groupby([d.sym, side]).sum().unstack(fill_value=0).iterrows():
+        c, p = g.get("C", 0), g.get("P", 0)
+        if c + p > 0:
+            out.setdefault(s, {})["pc_oi"] = math.log((p + 50) / (c + 50))
+    return out
+
+
+def read_news(f):
+    """Headlines saved in a scanner session file, counted only if published in the two days before the save."""
+    day, mins = stamp(f.name)
+    saved = load(f)
+    d = saved.get("vader_df") if isinstance(saved, dict) else None
+    if not isinstance(d, pd.DataFrame) or d.empty or not {"ticker", "media_source", "published_est", "headline", "compound"} <= set(d.columns):
+        return {}
+    when = pd.to_datetime(d.published_est.astype(str).str.replace(" EST", ""), format="%m/%d/%Y %I:%M %p", errors="coerce")
+    now = pd.Timestamp(day) + pd.Timedelta(minutes=mins if mins is not None else 570)
+    ok = (when <= now + pd.Timedelta(minutes=5)) & (when >= now - pd.Timedelta(days=2))
+    pub = d.publisher if "publisher" in d else pd.Series("", index=d.index)
+    ok &= np.array([about(str(s), str(h), str(m), str(p)) for s, h, m, p in zip(d.ticker, d.headline, d.media_source, pub)], dtype=bool)
+    out = {}
+    for s, g in d[ok].drop_duplicates(["ticker", "headline"]).groupby("ticker"):
+        r = out.setdefault(str(s), {})
+        for k, names in (("social", SOCIAL), ("press", PRESS)):
+            v = pd.to_numeric(g.compound[g.media_source.astype(str).str.startswith(names)], errors="coerce").dropna()
+            if len(v):
+                r[k], r[k + "_n"] = float(v.sum() / (len(v) + 2)), math.log1p(len(v))
+    return out
+
+
+def saved_history():
+    """Everything your scanner and --record have saved, as one table: day, ticker, metrics. Files are read once and remembered."""
+    jobs = [(f, read_contracts) for f in CACHE.glob("v*_contract_meta_*.json")] + [(f, read_quotes) for f in LOG.glob("*.pkl")]
+    jobs += [(f, read_quotes) for p in ("*tickets*.csv", "market_top60*.csv") for f in Path(".").glob(p)]
+    jobs += [(f, read_news) for f in CACHE.glob("*.pkl") if f.name.startswith(SESSIONS)]
+    STORE9.mkdir(parents=True, exist_ok=True)
+    book = STORE9 / "saved_history.pkl"
+    known, bad, fresh = load(book, {}), [], 0
+    for f, reader in jobs:
+        key = f"{f.parent.name}/{f.name}"
+        name = f.name if f.parent.name != LOG.name else "_" + f.name
+        if key in known or not stamp(name):
+            continue
+        try:
+            known[key] = (stamp(name), reader.__name__, reader(f if name == f.name else Named(f, name)))
+            fresh += 1
+        except Exception as e:                                     # a damaged file must not stop the run
+            bad.append(f"{f.name} ({type(e).__name__})")
+    if fresh:
+        save(known, book)
+    if bad:
+        print(f"  could not read {len(bad)} saved files, first: {bad[0]}")
+    rows = {}
+    order = {"read_quotes": 1}
+    for (day, mins), _, got in sorted(known.values(), key=lambda v: (v[0][0], order.get(v[1], 0), v[0][1] or 0)):
+        for s, m in got.items():                                   # the last save of a day wins
+            rows.setdefault((pd.Timestamp(day), s), {}).update(m)
+    if not rows:
+        return pd.DataFrame(columns=list(SAVED), index=pd.MultiIndex.from_tuples([], names=["date", "sym"]))
+    H = pd.DataFrame.from_dict(rows, orient="index")
+    H.index = pd.MultiIndex.from_tuples(H.index, names=["date", "sym"])
+    H = H.reindex(columns=list(SAVED)).astype(float).sort_index()
+    if H.oi_total.notna().any():
+        H["oi_change"] = H.oi_total.dropna().groupby(level="sym").diff()
+    return H
+
+
+class Named:
+    """A recorded file seen under a name that stamp() understands."""
+
+    def __init__(self, f, name):
+        self.f, self.name, self.suffix = f, name, f.suffix
+
+    def __fspath__(self):
+        return str(self.f)
+
+
+def show_history(H):
+    print(f"\n=== YOUR SAVED SCANNER HISTORY (each metric needs {MIN_SAVED_DAYS} trading days before it can be tested) ===")
+    if H.empty:
+        print("  Nothing found yet. Run  python scanner_v10.py --news  and  python ml_v10.py --record  every trading day.")
+        return
+    days = H.index.get_level_values("date")
+    print(f"  {days.min():%Y-%m-%d} to {days.max():%Y-%m-%d}, {H.index.get_level_values('sym').nunique()} tickers")
+    for k, name in SAVED.items():
+        n = days[H[k].notna()]
+        n = n[n.dayofweek < 5].nunique()
+        print(f"  {name:46s} {n:4d} days   " + ("ready to test" if n >= MIN_SAVED_DAYS else f"{MIN_SAVED_DAYS - n} more needed"))
+    if H.spread.notna().any():
+        print(f"  Your real option spreads: typical {H.spread.median():.1%} (the option test assumes {SPREAD:.0%})")
+
+
+def try_saved(X, H):
+    """Do the saved metrics improve the move-size forecast on later dates? Returns {ticker: adjustment} only if they do."""
+    show_history(H)
+    dates = np.sort(X.date.unique())
+    if H.empty:
+        return {}
+    T = H.reset_index()
+    at = np.searchsorted(dates, T.date.to_numpy().astype(dates.dtype))      # a weekend save counts for the next trading day
+    T = T[at < len(dates)].assign(date=dates[at[at < len(dates)]]).groupby(["date", "sym"], as_index=False).last()
+    cols = [k for k in SAVED if T.date[T[k].notna()].nunique() >= MIN_SAVED_DAYS]
+    if not cols:
+        return {}
+    T[cols] = T[cols] - T.groupby("date")[cols].transform("median")          # each ticker against that day's typical ticker
+    o = load(OOF_FILE)
+    d = o.merge(X[["date", "sym", "fv"]], on=["date", "sym"]).merge(T[["date", "sym"] + cols], on=["date", "sym"]).dropna(subset=cols, how="all")
+    d["miss"] = d.fv - np.log(d[f"vol{HORIZON}"] / 252 ** 0.5)
+    d = d.dropna(subset=["miss"])
+    d["miss"] -= d.groupby("date").miss.transform("median")
+    days = np.sort(d.date.unique())
+    model = lambda: make_pipeline(SimpleImputer(strategy="constant", fill_value=0.0), StandardScaler(), Ridge(200))
+    parts = []
+    for i in range(60, len(days), 10):
+        tr, te = d[d.date <= days[i - HORIZON - 1]], d[d.date.isin(days[i:i + 10])]
+        if len(tr) >= 300:
+            fix = model().fit(tr[cols], tr.miss).predict(te[cols])
+            parts.append(pd.Series((te.miss ** 2 - (te.miss - fix) ** 2).to_numpy(), index=te.date.to_numpy()))
+    if not parts:
+        print("  Not enough finished forecasts to test yet.")
+        return {}
+    g = pd.concat(parts).groupby(level=0).mean()
+    b = g.groupby(np.arange(len(g)) // 10).mean()                             # ten-day blocks, because five-day results overlap
+    t = float(b.mean() / (b.std() / math.sqrt(len(b)))) if len(b) >= 5 and b.std() > 0 else 0.0
+    used = t > 2.3
+    print(f"  Fair test on {len(g)} later days: t {t:+.1f} -> " + ("they improve the move-size forecast: USED" if used else "no proven improvement yet: NOT used"))
+    if not used:
+        return {}
+    now = T[T.date == dates[-1]].dropna(subset=cols, how="all")
+    return dict(zip(now.sym, np.exp(np.clip(model().fit(d[cols], d.miss).predict(now[cols]), -0.3, 0.3)))) if len(now) else {}
+
+
 def part_a(retest):
     P, x = gather()
     X, fe = make_table(P, x)
@@ -893,10 +1110,11 @@ def part_a(retest):
     fresh = old and not retest and OOF_FILE.exists() and time.time() - old["tested_at"] < RETEST_DAYS * 86400 and old["features"] == fe
     t = old if fresh else test_stock(X, fe)
     report_stock(t)
+    extra = try_saved(X, saved_history())
     m = fit_stock(X, fe)
     live = X[X.date == X.date.max()].copy()
     v, p, _ = predict_stock(m, live, fe)
-    out = {s: dict(vol={k: float(np.exp(v[k][i]) * t["scale"][k] * 252 ** 0.5) for k in HOLDS}, day=float(np.exp(v[HORIZON][i])), up=odds(float(p[i]), t), days=int(live.days.iloc[i]))
+    out = {s: dict(vol={k: float(np.exp(v[k][i]) * t["scale"][k] * 252 ** 0.5 * extra.get(s, 1.0)) for k in HOLDS}, day=float(np.exp(v[HORIZON][i])), up=odds(float(p[i]), t), days=int(live.days.iloc[i]))
            for i, s in enumerate(live.sym)}
     save(dict(last_bar=str(X.date.max())[:10], horizon=HORIZON, test=t, vol_ok=t["vol_ok"], dir_ok=t["dir_ok"] or t["dir_sure_ok"], tickers=out, untracked=x["untracked"]), MODEL_FILE)
     print(f"Saved forecasts for {len(out)} tickers -> {MODEL_FILE}", flush=True)
@@ -1550,8 +1768,8 @@ REPORT = [("Delta / Gamma / Theta / Vega / Rho", ["delta", "gamma_move", "theta_
           ("Closing auction (MOC), trade surge", ["s_moc", "s_trade_surge"]), ("Screener movers / most active", ["s_mover_rank", "s_active_rank"]),
           ("VADER news sentiment (Alpaca/Benzinga)", ["s_vader1", "s_vader5", "m_vader"]), ("Synthetic VIX, trend regime", ["s_vix", "s_trend_eff"]), ("Bitcoin risk proxy", ["s_btc1", "s_btc5"]),
           ("All 24 of the old model's inputs", ["s_macd", "s_ema9_21", "s_bb_width", "s_atr_pct", "s_sma10", "s_hi20", "s_rs_spy5"])]
-NO_HISTORY = "open interest, P/C OI, Vol/OI, VCO, option bid/ask depth, real option spread, quote age, penny tick (record them daily with --record); " \
-             "Yahoo, Google, Bing, Reddit, Seeking Alpha and StockTwits sentiment (no archive); Global Stock v3 (your account gets a 403)"
+NO_HISTORY = "open interest, P/C OI, Vol/OI, VCO, option bid/ask depth, real option spread, quote age, penny tick (your own saved copies are tested separately once there are enough days); " \
+             "Yahoo, Google, Bing, Reddit, Seeking Alpha and StockTwits sentiment (same: only your saved copies); Global Stock v3 (your account gets a 403)"
 
 
 def coverage(t, fe):
@@ -1600,6 +1818,8 @@ def record():
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     t0 = time.time()
+    if "--history" in argv:
+        return show_history(saved_history())
     load_env()
     if not os.environ.get("ALPACA_API_KEY") or not os.environ.get("ALPACA_SECRET_KEY"):
         raise SystemExit("Set ALPACA_API_KEY and ALPACA_SECRET_KEY in this terminal, or in a .env file in this folder.")
