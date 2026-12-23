@@ -5,6 +5,7 @@ One self-contained file. Needs only your Alpaca keys (environment or .env in thi
     python ml_v10.py --stock     stock part only (faster; enough for the daily refresh)
     python ml_v10.py --retest    repeat the weekly accuracy test now
     python ml_v10.py --download        download every day since START for every ticker, repair gaps and list the days per ticker (stop any time, it continues)
+    python ml_v10.py --compare-bars    test 5-minute against 15-minute history on the same days and say which is better (changes nothing)
     python ml_v10.py --check-dates     ask every data source for a past date and show what really comes back (about a minute)
     python ml_v10.py --news-history    download past Google News headlines by date, newest first (hours; stop any time, it continues)
     python ml_v10.py --history         show how many days of your own saved scanner data you have, metric by metric
@@ -40,6 +41,7 @@ warnings.filterwarnings("ignore")
 START = "2019-01-01"         # first training date
 MIN_DAYS = 300               # under this many trading days a ticker is UNTRACKED; from there on ALL its days are used
 MAX_TICKERS = 300            # most-traded stocks and ETFs with options that are followed. 0 = every one Alpaca has (needs a lot of memory and time)
+HISTORY_BARS = 15            # past intraday bars in minutes: 15 or 5. 5 is up to 3 times more to download. Each size is saved separately
 OPTION_DAYS = "all"          # "all" = learn from option prices of every trading day; "weekly" = one day a week (5 times less to download)
 budget_cap = 280.00
 min_contract_price = 0.70
@@ -229,13 +231,14 @@ def daily_panel(symbols):
 INTRA = ["o", "c", "orb_h", "orb_l", "vwap", "rv", "open_share", "last_hr", "pm_h", "pm_l", "pm_last", "pm_share", "ah_h", "ah_l", "ah_last", "px10", "vwap10", "vol10"]
 
 
-def summarise_day(bars):
-    """One day of 15-minute bars (4 AM to 8 PM) -> the scanner's pre-market, opening-range, VWAP and after-hours numbers."""
+def summarise_day(bars, size=15):
+    """One day of 15- or 5-minute bars (4 AM to 8 PM) -> the scanner's pre-market, opening-range, VWAP and after-hours numbers."""
     pm = [b for b in bars if b[0] < "09:30"]
     rth = [b for b in bars if "09:30" <= b[0] < "16:00"]
     ah = [b for b in bars if b[0] >= "16:00"]
-    if len(rth) < 8 or rth[0][0] != "09:30":
+    if len(rth) < 120 // size or rth[0][0] != "09:30":
         return None
+    orb = [b for b in rth if b[0] < "09:45"]
     nan = float("nan")
     vol = sum(b[5] for b in rth) or 1
     o, c = rth[0][1], rth[-1][4]
@@ -243,7 +246,7 @@ def summarise_day(bars):
     first = [b for b in rth if b[0] < "10:00"]
     v10 = sum(b[5] for b in first) or 1
     vw = lambda x, v: sum(b[6] * b[5] for b in x) / v
-    return (o, c, rth[0][2], rth[0][3], vw(rth, vol), math.sqrt(sum(s * s for s in steps)), v10 / vol, math.log(c / rth[-4][1]),
+    return (o, c, max(b[2] for b in orb), min(b[3] for b in orb), vw(rth, vol), math.sqrt(sum(s * s for s in steps)), v10 / vol, math.log(c / rth[-60 // size][1]),
             max(b[2] for b in pm) if pm else nan, min(b[3] for b in pm) if pm else nan, pm[-1][4] if pm else nan, sum(b[5] for b in pm) / vol,
             max(b[2] for b in ah) if ah else nan, min(b[3] for b in ah) if ah else nan, ah[-1][4] if ah else nan,
             first[-1][4], vw(first, v10), v10)
@@ -259,41 +262,61 @@ def et(ts):
     return _ET[ts]
 
 
-def fetch_days(sym, start, end=None):
-    """{day: summary} from 15-minute bars. Days without a normal opening are left out."""
+def fetch_days(sym, start, end=None, size=15):
+    """{day: summary} from intraday bars. Days without a normal opening are left out."""
     today, by, out = datetime.now(ET).strftime("%Y-%m-%d"), {}, {}
-    p = {"symbols": sym, "timeframe": "15Min", "start": start, "limit": 10000, "feed": "sip", "adjustment": "split"}
+    p = {"symbols": sym, "timeframe": f"{size}Min", "start": start, "limit": 10000, "feed": "sip", "adjustment": "split"}
     for b in pages("/v2/stocks/bars", dict(p, end=end) if end else p).get(sym, []):
         d, hm = et(b["t"])
         by.setdefault(d, []).append((hm, b["o"], b["h"], b["l"], b["c"], b["v"], b.get("vw") or b["c"]))
     for d, bars in by.items():
-        r = summarise_day(sorted(bars))
+        r = summarise_day(sorted(bars), size)
         if r and (d < today or datetime.now(ET).hour >= 16):
             out[d] = r
     return out
 
 
 def intraday(job):
-    """15-minute bars including pre-market and after-hours, reduced to one row per day and saved. Fetches new days, then any
-    older day that has a daily bar but no 15-minute summary (each such day is asked for once more, not on every run)."""
-    sym, traded = job
-    f, g = STORE9 / f"intra_{sym}.pkl", STORE9 / f"intra_{sym}.gaps.pkl"
+    """Intraday bars including pre-market and after-hours, reduced to one row per day and saved. Fetches new days, then any
+    older day that has a daily bar but no intraday summary (each such day is asked for once more, not on every run)."""
+    sym, traded, size = job
+    name = "intra" if size == 15 else f"intra{size}"
+    f, g = STORE9 / f"{name}_{sym}.pkl", STORE9 / f"{name}_{sym}.gaps.pkl"
     rows, asked = load(f, {}), load(g, set())
-    before = set(rows)
-    rows.update(fetch_days(sym, max(rows) if rows else WARMUP))
+    before, now = bool(rows), pd.Timestamp(datetime.now(ET).strftime("%Y-%m-%d"))
+    start = pd.Timestamp(max(rows) if rows else WARMUP)
+    while True:                                                      # a year at a time, so 5-minute bars fit in memory and progress is kept
+        end = start + timedelta(days=365)
+        last = end > now
+        rows.update(fetch_days(sym, f"{start:%Y-%m-%d}", None if last else f"{end:%Y-%m-%d}", size))
+        save(rows, f)
+        if last:
+            break
+        start = end - timedelta(days=6)                              # the cut-off day is fetched again in full
     if before:
         gaps = [d for d in traded if d not in rows and d not in asked]
         while gaps:
             run = [gaps.pop(0)]
             while gaps and (pd.Timestamp(gaps[0]) - pd.Timestamp(run[-1])).days <= 7:
                 run.append(gaps.pop(0))
-            for d, r in fetch_days(sym, run[0], (pd.Timestamp(run[-1]) + timedelta(days=1)).strftime("%Y-%m-%d")).items():
+            for d, r in fetch_days(sym, run[0], (pd.Timestamp(run[-1]) + timedelta(days=2)).strftime("%Y-%m-%d"), size).items():
                 rows.setdefault(d, r)
             asked |= {d for d in run if d not in rows}
             save(rows, f)
             save(asked, g)
-    save(rows, f)
     return rows
+
+
+def intraday_frames(C, size):
+    """{number: days x tickers} for every intraday number."""
+    jobs = [(s, tuple(C.index[C[s].notna()].strftime("%Y-%m-%d")), size) for s in C.columns]
+    raw = parallel(f"{size}-minute bars, pre-market to after-hours", intraday, jobs)
+    frames, out = {j[0]: pd.DataFrame.from_dict(r, orient="index", columns=INTRA) for j, r in raw.items() if r}, {}
+    for k in INTRA:
+        out[k] = pd.DataFrame({s: f[k] for s, f in frames.items()}, dtype=float)
+        out[k].index = pd.to_datetime(out[k].index)
+        out[k] = out[k].reindex(index=C.index, columns=C.columns)
+    return out
 
 
 def auctions(syms):
@@ -576,13 +599,7 @@ def gather():
     P = {k: v.drop(columns=[c for c in v.columns if c in drop]) for k, v in P.items()}
     cols, idx = list(P["close"].columns), P["close"].index
     x = {"untracked": young, "established": {s: bool(old[s]) for s in cols}}
-    raw = parallel("15-minute bars, pre-market to after-hours", intraday, [(s, tuple(C.index[C[s].notna()].strftime("%Y-%m-%d"))) for s in cols])
-    raw = {s: r for (s, _), r in raw.items()}
-    frames = {s: pd.DataFrame.from_dict(r, orient="index", columns=INTRA) for s, r in raw.items() if r}
-    for k in INTRA:
-        x[k] = pd.DataFrame({s: f[k] for s, f in frames.items()}, dtype=float)
-        x[k].index = pd.to_datetime(x[k].index)
-        x[k] = x[k].reindex(index=idx, columns=cols)
+    x.update(intraday_frames(P["close"], HISTORY_BARS))
     a = auctions(cols)
     for k in ("a_open", "a_close"):
         x[k] = None if a is None else a.assign(date=pd.to_datetime(a.date)).groupby(["date", "sym"])[k].max().unstack().reindex(index=idx, columns=cols).astype(float)
@@ -1021,7 +1038,7 @@ def test_stock(X, fe):
     half_ = z.date <= z.date.sort_values().iloc[len(z) // 2]
     b1, b0 = np.polyfit(sur[half_].astype(float), need[half_].astype(float), 1)
     e = lambda q: float((q[~half_] ** 2).mean())
-    return dict(tested_at=time.time(), features=fe, first=str(o.date.min())[:10], last=str(o.date.max())[:10], n=len(o), tickers=int(o.sym.nunique()),
+    return dict(tested_at=time.time(), features=fe, bars=HISTORY_BARS, first=str(o.date.min())[:10], last=str(o.date.max())[:10], n=len(o), tickers=int(o.sym.nunique()),
                 vol_r2=r2(o.vp), vol_r2_simple=r2(o.vs), vol_r2_price_only=r2(o.vb), vol_r2_20d=r2(o.v21), vol_t=vt, extra_t=vbt, vol_ok=bool(vt > 1.65),
                 volup_acc=float(right.mean()), volup_simple=float(simple.mean()), volup_acc_top20=float(right[top].mean()), volup_simple_top20=float(simple[top].mean()),
                 dir_acc=float(hit.mean()), dir_naive=float(naive.mean()), dir_t=dt_, dir_ok=bool(dt_ > 1.65 and hit.mean() > 0.5),
@@ -1589,6 +1606,41 @@ def try_saved(X, H):
     return dict(zip(now.sym, np.exp(np.clip(model().fit(d[passed], d.miss).predict(now[passed]), -0.3, 0.3)))) if len(now) else {}
 
 
+def compare_bars():
+    """The stock test twice, with 15- and 5-minute history: same tickers, same days, same model. Saves no forecasts."""
+    global OOF_FILE
+    P, x = gather()
+    keep, got, fv = OOF_FILE, {}, None
+    try:
+        for size in (15, 5):
+            print(f"\nTesting with {size}-minute history...", flush=True)
+            y = x if size == HISTORY_BARS else {**x, **intraday_frames(P["close"], size)}
+            X, fe = make_table(P, y)
+            OOF_FILE = STORE9 / f"compare_{size}.pkl"
+            test_stock(X, fe)
+            got[size] = load(OOF_FILE).set_index(["date", "sym"])
+            fv = X.set_index(["date", "sym"])[[f"fv{k}" for k in HOLDS]]
+    finally:
+        OOF_FILE = keep
+    both = got[15].index.intersection(got[5].index)
+    print(f"\n=== 5-MINUTE OR 15-MINUTE HISTORY? ({len(both):,} forecasts on unseen dates) ===\n  {'move size over':16s} {'15-minute':>10s} {'5-minute':>10s}   5-minute is")
+    t = {}
+    for k in HOLDS:
+        real, miss = fv.loc[both, f"fv{k}"], {}
+        for size in (15, 5):
+            e = real - np.log(got[size].loc[both, f"vol{k}"] / 252 ** 0.5)
+            miss[size] = (e - e.mean()).dropna()
+        gain = miss[15] ** 2 - miss[5] ** 2
+        m = gain.groupby(gain.index.get_level_values(0).to_period("Q")).mean()               # by quarter, because long holds overlap
+        t[k] = float(m.mean() / (m.std() / math.sqrt(len(m)))) if len(m) > 3 and m.std() > 0 else 0.0
+        r2 = {z: 1 - float((e ** 2).sum() / ((real - real.mean()) ** 2).sum()) for z, e in miss.items()}
+        print(f"  {k:2d} day{'s' if k > 1 else ' '}          {r2[15]:10.1%} {r2[5]:10.1%}   " + ("better" if t[k] > 2 else "worse" if t[k] < -2 else "no clear difference") + f" (t {t[k]:+.1f})")
+    long = [t[k] for k in (5, 10, 20)]                                # the lengths the option trades use
+    better = sum(v > 2 for v in long) >= 2 and min(long) > 0
+    print("  -> " + ("USE 5: set HISTORY_BARS = 5 near the top of ml_v10.py, then run  python ml_v10.py --retest" if better else "KEEP 15: 5-minute history is not clearly better. Leave HISTORY_BARS = 15"))
+    return t
+
+
 def part_a(retest):
     P, x = gather()
     X, fe = make_table(P, x)
@@ -1596,7 +1648,7 @@ def part_a(retest):
     per = X.groupby("sym").size()
     print(f"  Training days per ticker: typical {int(per.median()):,}, most {int(per.max()):,}, fewest {int(per.min()):,}. Testing...", flush=True)
     old = (load(MODEL_FILE) or {}).get("test")
-    fresh = old and not retest and OOF_FILE.exists() and time.time() - old["tested_at"] < RETEST_DAYS * 86400 and old["features"] == fe
+    fresh = old and not retest and OOF_FILE.exists() and time.time() - old["tested_at"] < RETEST_DAYS * 86400 and old["features"] == fe and old.get("bars", 15) == HISTORY_BARS
     t = old if fresh else test_stock(X, fe)
     report_stock(t)
     google_history(False)
@@ -2349,6 +2401,8 @@ def main(argv=None):
         return show_history(dated_history())
     if "--news-history" in argv:
         return google_history(True)
+    if HISTORY_BARS not in (5, 15):
+        raise SystemExit("HISTORY_BARS must be 5 or 15.")
     load_env()
     if not os.environ.get("ALPACA_API_KEY") or not os.environ.get("ALPACA_SECRET_KEY"):
         raise SystemExit("Set ALPACA_API_KEY and ALPACA_SECRET_KEY in this terminal, or in a .env file in this folder.")
@@ -2360,6 +2414,9 @@ def main(argv=None):
     if "--record" in argv:
         return record()
     try:
+        if "--compare-bars" in argv:
+            compare_bars()
+            return print(f"\nDone in {(time.time() - t0) / 60:.1f} minutes.")
         if "--download" in argv:
             download()
             return print(f"\nDone in {(time.time() - t0) / 60:.1f} minutes.")
