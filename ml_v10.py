@@ -1,22 +1,27 @@
-"""ML 10: the most accurate version. Same data as ML 10, better forecasts.   python ml_v10.py
+"""ML 10: the most accurate version. Same data as ML 9, better forecasts.   python ml_v10.py
 
 One self-contained file. Needs only your Alpaca keys (environment or .env in this folder).
     python ml_v10.py             train, test and save forecasts for the scanner (first run downloads a lot, then it is saved)
     python ml_v10.py --stock     stock part only (faster; enough for the daily refresh)
     python ml_v10.py --retest    repeat the weekly accuracy test now
+    python ml_v10.py --download        download every day since START for every ticker, repair gaps and list the days per ticker (stop any time, it continues)
+    python ml_v10.py --check-dates     ask every data source for a past date and show what really comes back (about a minute)
+    python ml_v10.py --news-history    download past Google News headlines by date, newest first (hours; stop any time, it continues)
     python ml_v10.py --history         show how many days of your own saved scanner data you have, metric by metric
     python ml_v10.py --record    save today's live-only metrics (open interest, depth, real spreads, Greeks) for future training
 
-PART A, stock model, 2019 to today, about 140 tickers. New in ML 10: more volatility inputs, the real VIX, and a blend of
+PART A, stock model, 2019 to today, MAX_TICKERS tickers. New in ML 10: more volatility inputs, the real VIX, and a blend of
         three views: all inputs together, the stock on its own, and the stock versus the whole market.
 PART B, contract model, 2024 to today. New in ML 10: it learns how much to trust the ML and how much to trust the option
         market's own forecast (implied volatility), and prices each option with the combination.
 Tickers with under 300 trading days of history are UNTRACKED: not trained on and not forecast.
 Every accuracy figure comes from later dates the model had not seen.
 """
-import hashlib, json, math, os, pickle, re, sys, time, warnings
+import hashlib, html, json, math, os, pickle, random, re, sys, threading, time, warnings
+import xml.etree.ElementTree as ET_XML
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -33,7 +38,9 @@ warnings.filterwarnings("ignore")
 
 # ================================ SETTINGS ================================
 START = "2019-01-01"         # first training date
-MIN_DAYS = 300               # under this many trading days a ticker is UNTRACKED
+MIN_DAYS = 300               # under this many trading days a ticker is UNTRACKED; from there on ALL its days are used
+MAX_TICKERS = 300            # most-traded stocks and ETFs with options that are followed. 0 = every one Alpaca has (needs a lot of memory and time)
+OPTION_DAYS = "all"          # "all" = learn from option prices of every trading day; "weekly" = one day a week (5 times less to download)
 budget_cap = 280.00
 min_contract_price = 0.70
 min_stock_price = 15.00
@@ -41,6 +48,7 @@ option_filter = "ALL"        # "ALL", "CALL" or "PUT"
 min_dte = 7
 max_dte = 45
 USE_NEWS = True              # Alpaca (Benzinga) headlines scored with VADER, plus earnings dates found in them
+USE_QUOTES = True            # stock bid/ask spread and size at midday, every day since START, for the option tickers
 USE_OPTION_TRADES = True     # unusual option activity (sweeps, blocks) from past option trades: the largest download
 # ================================ TEST RULES (do not tune after seeing results) ======================
 WARMUP = "2018-06-01"        # extra history so 50- and 63-day signals are ready on the first training date
@@ -49,7 +57,10 @@ HOLDS = (1, 2, 5, 10, 20)
 FIRST_TEST = 500
 TEST_BLOCK = 252
 RETEST_DAYS = 7
-MIN_SAVED_DAYS = 120         # saved scanner metrics are tested only after this many trading days
+MIN_SAVED_DAYS = 120         # these metrics are tested only after this many trading days
+GOOGLE_DAYS = 14             # one Google News request covers this many days (Google returns at most about 100 items)
+GOOGLE_WAIT = 3.0            # seconds between Google requests (Google publishes no limit, so the right speed is found by trying); it slows down further by itself when Google says "too many"
+GOOGLE_PAUSES = (10, 20, 40, 60, 60, 60)      # minutes to wait after a 429 before trying again; after the last one it stops for the day
 SPREAD = 0.06
 FEES = 1.30
 CHEAPEST = 0.20
@@ -71,7 +82,7 @@ STORE, STORE9, LOG = CACHE / "bt8", CACHE / "ml9", CACHE / "live_log"
 MODEL_FILE, OOF_FILE, WANTED = CACHE / "ml_v10.pkl", CACHE / "ml_v10_past_forecasts.pkl", CACHE / "ml_v7_wanted.json"
 CORE = ("SPY QQQ IWM DIA GLD SLV TLT HYG XLF XLE XLK XLV SMH SOXX SOXL TQQQ SQQQ KRE EEM FXI "
         "AAPL MSFT NVDA AMZN META GOOGL GOOG TSLA AVGO AMD INTC MU ORCL CRM ADBE NFLX QCOM TXN AMAT LRCX MRVL TSM ASML ARM SMCI "
-        "PLTR COIN MSTR HOOD SOFI UBER ABNB SHOP SNOW CRWD PANW NET DDOG RBLX DKNG ROKU PYPL SQ AFRM "
+        "PLTR COIN MSTR HOOD SOFI UBER ABNB SHOP SNOW CRWD PANW NET DDOG RBLX DKNG ROKU PYPL XYZ AFRM "
         "JPM BAC WFC C GS MS SCHW V MA AXP BRK.B KO PEP PG WMT COST TGT HD LOW NKE SBUX MCD CMG DIS "
         "PFE MRK LLY ABBV JNJ UNH BMY GILD CVS XOM CVX OXY SLB COP F GM BA CAT GE DE LMT RTX DAL UAL AAL CCL "
         "T VZ CSCO IBM BABA JD PDD NIO RIVN FCX NEM CLF X AA").split()
@@ -94,21 +105,58 @@ def load_env():
                     os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
 
 
+class Pace:
+    """Spreads requests from all threads under the per-minute limit. Alpaca's own headers correct the limit; after a 429 everyone waits for the reset."""
+
+    def __init__(self, per_minute, at_once, reserve):
+        self.limit, self.reserve, self.next, self.lock, self.slots = per_minute, reserve, 0.0, threading.Lock(), threading.Semaphore(at_once)
+
+    def wait(self):
+        with self.lock:
+            at = max(time.time(), self.next)
+            self.next = at + 60 / (self.limit * 0.9)                  # stay 10% under the limit
+        time.sleep(max(0.0, at - time.time()))
+
+    def learn(self, r):
+        try:
+            self.limit = max(10, int(r.headers.get("X-RateLimit-Limit") or self.limit))
+            left, reset = int(r.headers.get("X-RateLimit-Remaining") or 99), float(r.headers.get("X-RateLimit-Reset") or 0)
+        except (TypeError, ValueError, AttributeError):
+            return
+        if r.status_code == 429 or left <= min(self.reserve, self.limit // 10):
+            pause = min(max(reset - time.time(), 5.0 if r.status_code == 429 else 0.0), 65) + 0.25 + random.random() / 4
+            with self.lock:
+                self.next = max(self.next, time.time() + pause)
+
+
+# the same limits as the scanner: requests per minute, how many at once, and how many to keep in reserve
+PACE = {"https://data.alpaca.markets": Pace(10000, 8, 250), "https://api.alpaca.markets": Pace(200, 3, 15)}
+
+
 def get(path, params, base="https://data.alpaca.markets"):
     hdr = {"APCA-API-KEY-ID": os.environ.get("ALPACA_API_KEY", ""), "APCA-API-SECRET-KEY": os.environ.get("ALPACA_SECRET_KEY", "")}
-    for i in range(7):
+    bad = busy = 0
+    while bad < 7 and busy < 60:                                      # a rate limit is not a failure: wait for the reset and go on
+        PACE[base].wait()
         try:
-            r = requests.get(base + path, params=params, headers=hdr, timeout=60)
+            with PACE[base].slots:
+                r = requests.get(base + path, params=params, headers=hdr, timeout=60)
         except requests.RequestException:
-            time.sleep(2 ** i)
+            time.sleep(2 ** bad)
+            bad += 1
             continue
+        PACE[base].learn(r)
         if r.status_code == 200:
             return r.json()
         if r.status_code == 401:
             raise SystemExit("Alpaca rejected your keys (401). Set ALPACA_API_KEY and ALPACA_SECRET_KEY in this terminal, or in a .env file in this folder, then run again.")
-        if r.status_code not in (429, 500, 502, 503, 504):
+        if r.status_code == 429:
+            busy += 1
+            continue
+        if r.status_code not in (500, 502, 503, 504):
             raise Unavailable(f"HTTP {r.status_code} for {path}: {r.text[:160]}")
-        time.sleep(2 ** i)
+        time.sleep(2 ** bad)
+        bad += 1
     raise SystemExit("Alpaca stopped answering. Run the same command again: it continues where it stopped.")
 
 
@@ -211,41 +259,62 @@ def et(ts):
     return _ET[ts]
 
 
-def intraday(sym):
-    """15-minute bars including pre-market and after-hours, reduced to one row per day and saved (later runs fetch only new days)."""
-    f = STORE9 / f"intra_{sym}.pkl"
-    rows = load(f, {})
-    start = max(rows) if rows else WARMUP
-    today = datetime.now(ET).strftime("%Y-%m-%d")
-    by = {}
+def fetch_days(sym, start, end=None):
+    """{day: summary} from 15-minute bars. Days without a normal opening are left out."""
+    today, by, out = datetime.now(ET).strftime("%Y-%m-%d"), {}, {}
     p = {"symbols": sym, "timeframe": "15Min", "start": start, "limit": 10000, "feed": "sip", "adjustment": "split"}
-    for b in pages("/v2/stocks/bars", p).get(sym, []):
+    for b in pages("/v2/stocks/bars", dict(p, end=end) if end else p).get(sym, []):
         d, hm = et(b["t"])
         by.setdefault(d, []).append((hm, b["o"], b["h"], b["l"], b["c"], b["v"], b.get("vw") or b["c"]))
     for d, bars in by.items():
         r = summarise_day(sorted(bars))
         if r and (d < today or datetime.now(ET).hour >= 16):
-            rows[d] = r
+            out[d] = r
+    return out
+
+
+def intraday(job):
+    """15-minute bars including pre-market and after-hours, reduced to one row per day and saved. Fetches new days, then any
+    older day that has a daily bar but no 15-minute summary (each such day is asked for once more, not on every run)."""
+    sym, traded = job
+    f, g = STORE9 / f"intra_{sym}.pkl", STORE9 / f"intra_{sym}.gaps.pkl"
+    rows, asked = load(f, {}), load(g, set())
+    before = set(rows)
+    rows.update(fetch_days(sym, max(rows) if rows else WARMUP))
+    if before:
+        gaps = [d for d in traded if d not in rows and d not in asked]
+        while gaps:
+            run = [gaps.pop(0)]
+            while gaps and (pd.Timestamp(gaps[0]) - pd.Timestamp(run[-1])).days <= 7:
+                run.append(gaps.pop(0))
+            for d, r in fetch_days(sym, run[0], (pd.Timestamp(run[-1]) + timedelta(days=1)).strftime("%Y-%m-%d")).items():
+                rows.setdefault(d, r)
+            asked |= {d for d in run if d not in rows}
+            save(rows, f)
+            save(asked, g)
     save(rows, f)
     return rows
 
 
 def auctions(syms):
-    def one(chunk):
-        out, tok = {}, None
+    """Shares traded in the official opening and closing auctions, saved per ticker; later runs fetch only new days."""
+    def one(sym):
+        f = STORE9 / f"auction_{sym}.pkl"
+        out, tok = load(f, {}), None
+        p = {"symbols": sym, "start": max(out) if out else WARMUP, "limit": 10000, "feed": "sip"}
         while True:
-            p = {"symbols": ",".join(chunk), "start": WARMUP, "limit": 10000, "feed": "sip"}
             j = get("/v2/stocks/auctions", dict(p, page_token=tok) if tok else p)
-            for s, ds in (j.get("auctions") or {}).items():
-                for x in ds:        # the official print is repeated by several venues: keep the largest
-                    a, b = (max([q.get("s", 0) for q in x.get(k) or []], default=0) for k in ("o", "c"))
-                    e = out.setdefault((x["d"], s), [0, 0])
-                    e[0], e[1] = max(e[0], a), max(e[1], b)
+            for x in (j.get("auctions") or {}).get(sym) or []:      # the official print is repeated by several venues: keep the largest
+                a, b = (max([q.get("s", 0) for q in x.get(k) or []], default=0) for k in ("o", "c"))
+                e = out.get(x["d"], (0, 0))
+                out[x["d"]] = (max(e[0], a), max(e[1], b))
             tok = j.get("next_page_token")
             if not tok:
-                return out
-    res = parallel("opening/closing auctions", one, [tuple(syms[i:i + 5]) for i in range(0, len(syms), 5)])
-    rows = [(d, s, *v) for part in res.values() for (d, s), v in part.items()]
+                break
+        save(out, f)
+        return out
+    res = parallel("opening/closing auctions", one, syms)
+    rows = [(d, s, *v) for s, part in res.items() for d, v in part.items()]
     return pd.DataFrame(rows, columns=["date", "sym", "a_open", "a_close"]) if rows else None
 
 
@@ -416,31 +485,58 @@ def news_panels(raw, idx, cols):
 
 
 def dividends(syms):
-    """{ticker: sorted ex-dividend dates}"""
+    """{ticker: sorted ex-dividend dates}, {ticker: sorted split dates}"""
     def one(chunk):
         out, tok = [], None
         while True:
-            p = {"symbols": ",".join(chunk), "types": "cash_dividend", "start": WARMUP, "end": (datetime.now(ET) + timedelta(days=60)).strftime("%Y-%m-%d"), "limit": 1000}
+            p = {"symbols": ",".join(chunk), "types": "cash_dividend,forward_split,reverse_split", "start": WARMUP, "end": (datetime.now(ET) + timedelta(days=60)).strftime("%Y-%m-%d"), "limit": 1000}
             j = get("/v1/corporate-actions", dict(p, page_token=tok) if tok else p)
-            out += [(x["symbol"], x["ex_date"]) for x in (j.get("corporate_actions") or {}).get("cash_dividends") or [] if x.get("ex_date")]
+            ca = j.get("corporate_actions") or {}
+            out += [(k == "cash_dividends", x["symbol"], x["ex_date"]) for k in ("cash_dividends", "forward_splits", "reverse_splits") for x in ca.get(k) or [] if x.get("ex_date") and x.get("symbol")]
             tok = j.get("next_page_token")
             if not tok:
                 return out
-    res = parallel("dividends", one, [tuple(syms[i:i + 40]) for i in range(0, len(syms), 40)])
-    out = {}
+    res = parallel("dividends and splits", one, [tuple(syms[i:i + 40]) for i in range(0, len(syms), 40)])
+    div, split = {}, {}
     for part in res.values():
-        for s, d in part:
-            out.setdefault(s, set()).add(d)
-    return {s: sorted(v) for s, v in out.items()}
+        for paid, s, d in part:
+            (div if paid else split).setdefault(s, set()).add(d)
+    return {s: sorted(v) for s, v in div.items()}, {s: sorted(v) for s, v in split.items()}
 
 
-def bitcoin():
+def daily_quotes(C):
+    """The stock's best bid, ask and sizes at 12:30 PM on every day since START, one request per ticker and day; saved, so only new days are fetched."""
+    def one(sym):
+        f = STORE9 / f"quotes_{sym}.pkl"
+        have = load(f, {})
+        todo = [d for d in C.index[C[sym].notna() & (C.index >= START)].strftime("%Y-%m-%d") if d not in have]
+        try:
+            for k, d in enumerate(todo, 1):
+                t = pd.Timestamp(f"{d} 12:30", tz="America/New_York").tz_convert("UTC")
+                j = get("/v2/stocks/quotes", {"symbols": sym, "start": t.strftime("%Y-%m-%dT%H:%M:%SZ"), "end": (t + timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ"), "limit": 1, "feed": "sip"})
+                q = ((j.get("quotes") or {}).get(sym) or [{}])[0]
+                have[d] = q.get("bp", 0), q.get("ap", 0), q.get("bs", 0), q.get("as", 0)
+                if k % 200 == 0:
+                    save(have, f)
+        finally:
+            save(have, f)
+        return have
+    print(f"  stock bid/ask for {C.shape[1]} tickers and every day: the first time this can take an hour or more", flush=True)
+    got = parallel("stock bid/ask, every day", one, list(C.columns))
+    if not got:
+        return None, None
+    wide = lambda fn: pd.DataFrame({s: pd.Series({pd.Timestamp(d): fn(*q) for d, q in v.items()}, dtype=float) for s, v in got.items()})
+    nan = float("nan")
+    return wide(lambda b, a, bs, as_: math.log((a - b) / (a + b) * 2) if a > b > 0 else nan), wide(lambda b, a, bs, as_: bs / (bs + as_) - 0.5 if bs + as_ > 0 else nan)
+
+
+def bitcoin(coin="BTC/USD"):
     try:
-        raw = pages("/v1beta3/crypto/us/bars", {"symbols": "BTC/USD", "timeframe": "1Day", "start": "2020-06-01", "limit": 10000})
+        raw = pages("/v1beta3/crypto/us/bars", {"symbols": coin, "timeframe": "1Day", "start": "2020-06-01", "limit": 10000})
     except Unavailable as e:
-        print(f"  bitcoin skipped: {e}")
+        print(f"  {coin} skipped: {e}")
         return None
-    b = raw.get("BTC/USD") or []
+    b = raw.get(coin) or []
     return pd.Series({pd.Timestamp(x["t"][:10]): x["c"] for x in b}, dtype=float).sort_index() if b else None
 
 
@@ -466,8 +562,8 @@ def vix_history():
 
 def gather():
     """Everything Part A learns from."""
-    syms = CORE + TICKERS + wanted_tickers() + active_tickers()
     print("PART A: downloading stock history...", flush=True)
+    syms = list(dict.fromkeys(TICKERS + CORE + wanted_tickers() + active_tickers() + optionable()))
     P = daily_panel(syms)
     C = P["close"]
     n, first = C.notna().sum(), C.apply(pd.Series.first_valid_index)
@@ -480,7 +576,8 @@ def gather():
     P = {k: v.drop(columns=[c for c in v.columns if c in drop]) for k, v in P.items()}
     cols, idx = list(P["close"].columns), P["close"].index
     x = {"untracked": young, "established": {s: bool(old[s]) for s in cols}}
-    raw = parallel("15-minute bars, pre-market to after-hours", intraday, cols)
+    raw = parallel("15-minute bars, pre-market to after-hours", intraday, [(s, tuple(C.index[C[s].notna()].strftime("%Y-%m-%d"))) for s in cols])
+    raw = {s: r for (s, _), r in raw.items()}
     frames = {s: pd.DataFrame.from_dict(r, orient="index", columns=INTRA) for s, r in raw.items() if r}
     for k in INTRA:
         x[k] = pd.DataFrame({s: f[k] for s, f in frames.items()}, dtype=float)
@@ -497,10 +594,62 @@ def gather():
         else:
             got = parallel("news headlines", lambda s: news(s, score), cols)
             x["news"] = news_panels(got, idx, cols) if got else None
-    x["div"] = dividends(cols)
-    x["btc"] = bitcoin()
+    x["div"], x["split"] = dividends(cols)
+    x["btc"], x["eth"] = bitcoin("BTC/USD"), bitcoin("ETH/USD")
+    x["q_spread"], x["q_tilt"] = daily_quotes(C[[s for s in cols if s in TICKERS]]) if USE_QUOTES else (None, None)
     x["vix"] = vix_history()
+    day_report(P, x)
     return P, x
+
+
+def optionable():
+    """The most-traded US stocks and ETFs that have options, at or above min_stock_price: the list is made once a week."""
+    f = STORE9 / "optionable.pkl"
+    old = load(f)
+    if old and time.time() - old[0] < 7 * 86400 and old[1] == (MAX_TICKERS, min_stock_price):
+        return old[2]
+    try:
+        every = get("/v2/assets", {"status": "active", "asset_class": "us_equity", "attributes": "options_enabled"}, base="https://api.alpaca.markets")
+    except Unavailable as e:
+        print(f"  list of tickers with options skipped: {e}")
+        return old[2] if old else []
+    names = sorted({a["symbol"] for a in every if isinstance(a, dict) and re.fullmatch(r"[A-Z]{1,5}(\.[A-Z])?", a.get("symbol") or "")})
+    start = (datetime.now(ET) - timedelta(days=60)).strftime("%Y-%m-%d")
+
+    def one(chunk):
+        raw = pages("/v2/stocks/bars", {"symbols": ",".join(chunk), "timeframe": "1Day", "start": start, "limit": 10000, "feed": "sip"})
+        return {s: float(np.median([b["c"] * b["v"] for b in bars])) for s, bars in raw.items() if len(bars) >= 20 and bars[-1]["c"] >= min_stock_price}
+    size = {}
+    for part in parallel("size of every ticker with options", one, [tuple(names[i:i + 100]) for i in range(0, len(names), 100)]).values():
+        size.update(part)
+    out = sorted(size, key=size.get, reverse=True)[:MAX_TICKERS or None]
+    if out:
+        print(f"  {len(names):,} tickers have options; following the {len(out):,} most traded at ${min_stock_price:.0f} or more")
+        save((time.time(), (MAX_TICKERS, min_stock_price), out), f)
+    return out
+
+
+def day_report(P, x):
+    """How many days each ticker has, against the days the market was open. Full list in ml_v10_days.csv."""
+    C, op = P["close"], x["o"].reindex(index=P["close"].index, columns=P["close"].columns)
+    C, op = C[C.index >= START], op[op.index >= START]
+    first = C.apply(pd.Series.first_valid_index)
+    last = C.apply(pd.Series.last_valid_index)
+    open_days = pd.Series({s: int(((C.index >= first[s]) & (C.index <= last[s])).sum()) for s in C.columns})
+    au = x["a_close"]
+    d = pd.DataFrame(dict(first_day=first.dt.strftime("%Y-%m-%d"), last_day=last.dt.strftime("%Y-%m-%d"), market_days=open_days, daily_bars=C.notna().sum(),
+                          intraday_days=(op.notna() & C.notna()).sum(), auction_days=0 if au is None else au.reindex(index=C.index).notna().sum()))
+    d["missing_daily"], d["missing_intraday"] = d.market_days - d.daily_bars, d.daily_bars - d.intraday_days
+    d.rename_axis("ticker").sort_values(["missing_daily", "missing_intraday"], ascending=False).to_csv("ml_v10_days.csv")
+    whole = first <= C.index[0] + pd.Timedelta(days=7)
+    print(f"\n=== DAYS DOWNLOADED since {START} ===")
+    print(f"  The market was open {len(C):,} days, {C.index[0]:%Y-%m-%d} to {C.index[-1]:%Y-%m-%d}")
+    print(f"  {len(d)} tickers: {int(whole.sum())} go back to the start, {int((~whole).sum())} began trading later and are complete from their first day")
+    print(f"  Daily bars     {d.daily_bars.sum() / d.market_days.sum():7.2%} of all possible days ({int(d.missing_daily.sum()):,} missing)")
+    print(f"  Intraday bars  {d.intraday_days.sum() / d.daily_bars.sum():7.2%} ({int(d.missing_intraday.sum()):,} missing: Alpaca has no normal opening trade that day)")
+    if au is not None:
+        print(f"  Auctions       {(d.auction_days / d.daily_bars).clip(upper=1).mean():7.2%}")
+    print("  Every ticker, with its first day and any missing days: ml_v10_days.csv", flush=True)
 
 
 def wanted_tickers():
@@ -578,6 +727,8 @@ def signals(P, x):
     F["bb_width"] = np.log(C.rolling(20).std() / C.rolling(20).mean())
     F["hi20"] = (C / H.rolling(20).max() - 1) / sd
     F["lo20"] = (C / L.rolling(20).min() - 1) / sd
+    F["vol_chg"] = np.log(V.where(V > 0)).diff().clip(-4, 4)
+    F["vol_z20"] = ((V - V.rolling(20).mean()) / V.rolling(20).std().replace(0, np.nan)).clip(-4, 4)
     F["trend_eff"] = (C - C.shift(14)).abs() / atr.rolling(14).sum()
     o_, c_, u_, d_ = np.log(O / C.shift()), np.log(C / O), np.log(H / O), np.log(L / O)
     k = 0.34 / (1.34 + 21 / 19)
@@ -634,6 +785,19 @@ def signals(P, x):
     if x["btc"] is not None:
         b = np.log(x["btc"]).shift().reindex(idx, method="ffill")  # yesterday's close: today's bitcoin bar is not finished yet
         F["btc1"], F["btc5"] = wide(b.diff()), wide(b.diff(5))
+        F["btc_vol"] = wide(np.log(b.diff().rolling(10).std() + 1e-4))
+    if x.get("eth") is not None:
+        F["eth5"] = wide(np.log(x["eth"]).shift().reindex(idx, method="ffill").diff(5))
+    if x.get("split"):
+        F["since_split"] = pd.DataFrame(120.0, index=idx, columns=cols)
+        for s, ds in x["split"].items():
+            if s in cols:
+                past_ = pd.Series(pd.to_datetime(ds), index=pd.to_datetime(ds)).reindex(idx, method="ffill")          # splits that already happened, never coming ones
+                F["since_split"][s] = (idx.to_series() - past_).dt.days.clip(upper=120).fillna(120)
+    if x.get("q_spread") is not None:
+        qs = x["q_spread"].reindex(index=idx, columns=cols)
+        F["q_spread"], F["q_spread_chg"] = qs, qs - qs.rolling(20, min_periods=10).mean()
+        F["q_tilt"] = x["q_tilt"].reindex(index=idx, columns=cols)
     # --- ML 10: more ways to see volatility (tested on real prices: 5-day forecasts improved from 48% to 54% explained)
     n = lambda k, mp=None: 0.5 * np.log((dv ** 2).rolling(k, min_periods=mp or k).mean())
     calm = n(63)
@@ -659,7 +823,7 @@ def signals(P, x):
         F["w_vix_rv"] = wide(np.log(w / 100 / 252 ** 0.5) - n(21).median(axis=1))
     SIGNED.clear()
     SIGNED.update(f for f in F if f in ("rsi", "ibs", "gap", "hi", "s50", "sma10", "macd", "ema9_21", "hi20", "lo20", "vs_pdh", "vs_pdl", "day_vwap", "mover_rank", "orb_break",
-                                        "vwap_close", "last_hr", "pm_fade", "ah_move", "vader1", "vader5", "vader_mkt", "btc1", "btc5", "spy_sma20", "qqq_sma20", "spy_vs_vwap", "qqq_vs_vwap",
+                                        "vwap_close", "last_hr", "pm_fade", "ah_move", "vader1", "vader5", "vader_mkt", "btc1", "btc5", "eth5", "q_tilt", "spy_sma20", "qqq_sma20", "spy_vs_vwap", "qqq_vs_vwap",
                                         "rs_spy5", "rs_qqq5") or re.fullmatch(r"(r|rs|mk)\d+", f))
     return F
 
@@ -689,9 +853,8 @@ def make_table(P, x):
     X.insert(0, "sym", np.tile(cols.to_numpy(), len(idx)))
     X.insert(0, "date", np.repeat(idx.to_numpy(), len(cols)))
     age = P["close"].notna().cumsum()
-    old = np.array([x["established"].get(s, False) for s in cols])
     X["days"] = age.to_numpy().ravel()
-    keep = (np.where(old, True, age.to_numpy() >= MIN_DAYS)).ravel() & (X.date >= START).to_numpy()
+    keep = P["close"].notna().to_numpy().ravel() & (X.date >= START).to_numpy()          # every day of every followed ticker
     X = X[keep].replace([np.inf, -np.inf], np.nan).dropna(subset=["v63", "r63"]).reset_index(drop=True)
     fe = list(F)
     X[fe] = X[fe].clip(-120, 120)
@@ -871,6 +1034,7 @@ def test_stock(X, fe):
 
 def report_stock(t):
     print(f"\n=== PART A ACCURACY ({t['first']} to {t['last']}, {t['tickers']} tickers, {t['n']:,} forecasts on unseen dates) ===")
+    print(f"(It learns from {START} on. The first {FIRST_TEST} trading days are used only for learning, so the exam starts in {t['first'][:4]}.)")
     print(f"MOVE SIZE  variation explained: ML 10 {t['vol_r2']:.1%} | price-only inputs {t['vol_r2_price_only']:.1%} | simple formula {t['vol_r2_simple']:.1%} | 20-day vol {t['vol_r2_20d']:.1%}")
     print(f"           extra metrics vs price-only: {'reliably better' if t['extra_t'] > 1.65 else 'reliably worse' if t['extra_t'] < -1.65 else 'no reliable difference'} (t {t['extra_t']:+.1f})")
     print(f"           volatility up or down vs last month: {t['volup_acc']:.1%} right (simple formula {t['volup_simple']:.1%}); most confident 20%: {t['volup_acc_top20']:.1%} ({t['volup_simple_top20']:.1%})")
@@ -888,9 +1052,12 @@ def odds(p, t):
 
 
 # ================================================================ your own saved scanner history
-SAVED = {"pc_oi": "P/C open interest", "oi_total": "Open interest", "oi_near": "Share of OI within 21 days", "oi_change": "Change in open interest", "vol_oi": "Volume / OI",
+SAVED = {"g_press": "Google News sentiment, by date", "g_press_n": "Google News articles, by date", "g_social": "Reddit/StockTwits via Google, by date", "g_social_n": "Reddit/StockTwits via Google, items",
+         "exp_pc_oi": "P/C open interest, expired contracts", "exp_oi": "Open interest, expired contracts",
+         "pc_oi": "P/C open interest", "oi_total": "Open interest", "oi_near": "Share of OI within 21 days", "oi_change": "Change in open interest", "vol_oi": "Volume / OI",
          "vco": "VCO confirmed share", "spread": "Option bid/ask spread", "depth": "Option depth", "depth_tilt": "Bid vs ask depth", "quote_age": "Quote age",
          "social": "Reddit + StockTwits sentiment", "social_n": "Reddit + StockTwits posts", "press": "Yahoo, Google, Bing, Seeking Alpha sentiment", "press_n": "Yahoo, Google, Bing, Seeking Alpha articles"}
+GROUPS = {"Google News by date": ("g_",), "expired-contract open interest": ("exp_",), "your saved scanner files": ("",)}
 SESSIONS = ("premarket", "buy_at_open", "after_orb", "intraday", "curb", "after_hours")
 SOCIAL, PRESS = ("StockTwits", "Reddit"), ("Yahoo", "Google", "Bing", "Seeking")
 
@@ -1047,10 +1214,319 @@ class Named:
         return str(self.f)
 
 
+# ================================================================ history that can be asked for by date
+ETFS = set("SPY QQQ IWM DIA GLD SLV TLT HYG XLF XLE XLK XLV SMH SOXX SOXL SOXS TQQQ SQQQ KRE EEM FXI DRAM SCHD IBIT KWEB VOO SPYM".split())
+
+
+class Slow(RuntimeError):
+    """Google asked us to stop for now."""
+    wait = 0                                                          # seconds Google asked for, if it said
+
+
+def google(query, start, end):
+    """[(time in New York, headline, publisher)] published from start up to end. Google's RSS search takes dates: after:2024-01-01 before:2024-01-15"""
+    q = f"{query} after:{start - timedelta(days=1):%Y-%m-%d} before:{end + timedelta(days=1):%Y-%m-%d}"
+    r = None
+    for i in range(3):
+        try:
+            r = requests.get("https://news.google.com/rss/search", params={"q": q, "hl": "en-US", "gl": "US", "ceid": "US:en"}, headers={"User-Agent": "Mozilla/5.0"}, timeout=20)
+            break
+        except requests.RequestException:
+            time.sleep(2 ** i)
+    if r is None:
+        raise Slow("no connection to news.google.com")
+    if r.status_code != 200:
+        e = Slow(f"HTTP {r.status_code}")
+        after = str((getattr(r, "headers", None) or {}).get("Retry-After") or "")
+        e.wait = int(after) if after.isdigit() else 0
+        raise e
+    try:
+        root = ET_XML.fromstring(r.content)
+    except ET_XML.ParseError:
+        raise Slow("a page that is not a news feed")
+    out = []
+    for it in root.iter("item"):
+        title, pub = html.unescape(it.findtext("title") or "").strip(), (it.findtext("source") or "").strip()
+        if pub and title.endswith(" - " + pub):
+            title = title[:-len(pub) - 3].strip()
+        try:
+            t = pd.Timestamp(parsedate_to_datetime(it.findtext("pubDate") or "")).tz_convert("America/New_York").tz_localize(None)
+        except (TypeError, ValueError):
+            continue
+        if title and start <= t < end:                              # Google's own date filter is loose; the item's time decides
+            out.append((t, title, pub))
+    return out
+
+
+def google_queries(sym):
+    """The same searches the scanner makes."""
+    return {"press": f"{sym} {'ETF' if sym in ETFS else 'stock'}", "social": f"{sym} (site:reddit.com OR site:stocktwits.com OR reddit OR wallstreetbets OR stocktwits)"}
+
+
+def google_history(full):
+    """Fills cache/ml9/google_<ticker>.pkl, newest dates first. full=False only refreshes the current window."""
+    score = make_scorer()
+    if score is None:
+        print("  Google News skipped: run  pip install vaderSentiment")
+        return
+    STORE9.mkdir(parents=True, exist_ok=True)
+    now = pd.Timestamp(datetime.now(ET).replace(tzinfo=None))
+    starts = list(pd.date_range(START, now, freq=f"{GOOGLE_DAYS}D"))[::-1]
+    if not full:
+        starts = starts[:1 + ((now - starts[0]).days < 3)]           # early in a window, finish the one before it too
+    files = {s: STORE9 / f"google_{s}.pkl" for s in TICKERS}
+    if not full:
+        files = {s: f for s, f in files.items() if f.exists()}
+        if not files:
+            return
+    store = {s: load(f, {"items": {}, "done": {}}) for s, f in files.items()}
+    speed = STORE9 / "speed_google.pkl"                              # the speed Google last accepted, remembered between runs
+    gap = max(GOOGLE_WAIT, load(speed, GOOGLE_WAIT))
+    jobs = [(a, s, kind) for a in starts for s in files for kind in ("press", "social") if store[s]["done"].get((kind, a), a) < min(a + timedelta(days=GOOGLE_DAYS + 1), now - timedelta(hours=3))]
+    if full:
+        print(f"Google News, {START} to today: {len(jobs):,} requests left, about {len(jobs) * (gap + 0.5) / 3600:.1f} hours. Press Ctrl+C to stop; run it again to continue.", flush=True)
+    last, k, fine = time.time(), 0, 0
+
+    def ask(*q):
+        nonlocal gap, fine
+        for pause in (*GOOGLE_PAUSES, None):
+            try:
+                got = google(*q)
+                fine += 1
+                if fine % 300 == 0:
+                    gap = max(GOOGLE_WAIT, gap * 0.8)                 # a long quiet stretch: carefully a little faster
+                    save(gap, speed)
+                return got
+            except Slow as e:
+                if not full or pause is None:
+                    raise
+                gap, fine = min(gap * 1.5, 20), 0
+                save(gap, speed)
+                rest = max(pause * 60, e.wait)
+                print(f"  Google said: too many requests ({e}). Waiting {rest / 60:.0f} minutes, then continuing by itself, slower ({gap:.0f}s apart). Everything so far is saved.", flush=True)
+                time.sleep(rest)
+    try:
+        for k, (a, s, kind) in enumerate(jobs, 1):
+            for t, title, pub in ask(google_queries(s)[kind], a, a + timedelta(days=GOOGLE_DAYS)):
+                if about(s, title, "Google", pub):
+                    store[s]["items"].setdefault((kind, title.lower()), (t, round(score(title), 3)))
+            store[s]["done"][(kind, a)] = now                        # everything up to this moment is known
+            save(store[s], files[s])
+            if time.time() - last > 60:
+                last = time.time()
+                print(f"  {k:,} of {len(jobs):,}, now at {a:%Y-%m-%d}", flush=True)
+            time.sleep(gap)
+    except Slow as e:
+        print(f"  Google stopped answering ({e}) after {k - 1:,} requests. What was downloaded is saved. Run the same command again tomorrow: it continues where it stopped.")
+    except KeyboardInterrupt:
+        print("  Stopped. What was downloaded is saved; run the same command to continue.")
+        if not full:
+            raise
+    else:
+        if full:
+            print("  Google News history is complete.")
+
+
+def by_day(t):
+    """The trading day an item counts for: after 4 PM or at a weekend means the next weekday."""
+    t = pd.DatetimeIndex(t)
+    d = t.normalize() + pd.to_timedelta((t.hour >= 16).astype(int), unit="D")
+    return d + pd.to_timedelta(np.select([d.dayofweek == 5, d.dayofweek == 6], [2, 1], 0), unit="D")
+
+
+def google_panel():
+    """day, ticker -> sentiment and number of items over two trading days. Days never downloaded stay empty, not zero."""
+    grid, out = pd.bdate_range(START, datetime.now(ET).strftime("%Y-%m-%d")), []
+    for f in STORE9.glob("google_*.pkl"):
+        g = load(f, None)
+        if not g:
+            continue
+        P = pd.DataFrame(index=grid)
+        for kind in ("press", "social"):
+            known = np.zeros(len(grid), bool)
+            for (k, a), upto in g["done"].items():
+                if k == kind:
+                    known |= (grid >= a) & (grid < a + timedelta(days=GOOGLE_DAYS)) & (grid <= upto)
+            rows = [v for (k, _), v in g["items"].items() if k == kind]
+            n = tot = pd.Series(0.0, index=grid)
+            if rows:
+                day = by_day([r[0] for r in rows])
+                v = pd.Series([r[1] for r in rows], index=day).groupby(level=0).agg(["size", "sum"]).reindex(grid, fill_value=0.0)
+                n, tot = v["size"].astype(float), v["sum"]
+            n, tot = n.rolling(2, min_periods=1).sum(), tot.rolling(2, min_periods=1).sum()
+            P[f"g_{kind}"], P[f"g_{kind}_n"] = (tot / (n + 2)).where(known), np.log1p(n).where(known)
+        P = P.dropna(how="all")
+        P.index = pd.MultiIndex.from_product([P.index, [f.stem[7:]]], names=["date", "sym"])
+        out.append(P)
+    return pd.concat(out) if out else None
+
+
+def expired_oi():
+    """Last open interest of contracts that have expired, per ticker and expiration. Alpaca keeps one number per contract, its last."""
+    f = STORE9 / "expired_oi.pkl"
+    have, today = load(f, {}), pd.Timestamp(datetime.now(ET).strftime("%Y-%m-%d"))
+    months = pd.date_range(FIRST[:8] + "01", today, freq="MS")
+
+    def one(job):
+        sym, m = job
+        out, tok = {}, None
+        p = {"underlying_symbols": sym, "status": "inactive", "expiration_date_gte": f"{m:%Y-%m-%d}", "expiration_date_lte": f"{min(m + pd.offsets.MonthEnd(0), today - timedelta(days=1)):%Y-%m-%d}", "limit": 10000}
+        while True:
+            j = get("/v2/options/contracts", dict(p, page_token=tok) if tok else p, base="https://api.alpaca.markets")
+            for c in j.get("option_contracts") or []:
+                if c.get("open_interest") is not None and (c.get("open_interest_date") or "9") <= c["expiration_date"]:
+                    a = out.setdefault(c["expiration_date"], [0.0, 0.0])
+                    a[c["type"] == "put"] += float(c["open_interest"])
+            tok = j.get("next_page_token")
+            if not tok:
+                return out
+    if not have:                                                    # one question first: does this account get any?
+        try:
+            first = one(("SPY", months[-2]))
+        except Unavailable as e:
+            print(f"  open interest of expired contracts: not available ({e})")
+            return {}
+        if not any(c + p for c, p in first.values()):
+            print("  open interest of expired contracts: Alpaca returned none")
+            return {}
+    todo = [(s, m) for s in TICKERS for m in months if (s, m) not in have and m < today]
+    if todo:
+        got = parallel("open interest of expired contracts", one, todo, workers=3)
+        keep = {k: v for k, v in got.items() if k[1] + pd.offsets.MonthEnd(0) < today - timedelta(days=3)}
+        have.update(keep)
+        save(have, f)
+        have = {**have, **got}
+    return have
+
+
+def oi_panel(have):
+    """The put/call balance of the last expired chain, usable from the weekday after expiration, for five weekdays."""
+    rows = {}
+    for (sym, _), exps in have.items():
+        for exp, (c, p) in exps.items():
+            if c + p > 0:
+                rows[(pd.Timestamp(exp) + pd.offsets.BDay(1), sym)] = (math.log((p + 50) / (c + 50)), math.log(c + p))
+    if not rows:
+        return None
+    d = pd.DataFrame.from_dict(rows, orient="index", columns=["exp_pc_oi", "exp_oi"])
+    d.index = pd.MultiIndex.from_tuples(d.index, names=["date", "sym"])
+    w = d.unstack("sym").sort_index()
+    w = w.reindex(pd.bdate_range(w.index[0], datetime.now(ET).strftime("%Y-%m-%d"))).ffill(limit=4)
+    w.index.name = "date"
+    return w.stack("sym", future_stack=True).dropna(how="all")
+
+
+def dated_history(oi=None):
+    """Saved scanner files plus everything that could be downloaded by date."""
+    parts = [p for p in (saved_history(), google_panel(), oi_panel(load(STORE9 / "expired_oi.pkl", {}) if oi is None else oi)) if p is not None and len(p)]
+    if not parts:
+        return saved_history()
+    H = pd.concat(parts, axis=0)
+    return H.groupby(level=["date", "sym"]).first().reindex(columns=list(SAVED)).sort_index()
+
+
+def check_dates():
+    """Asks every source in the scanner for a week about a year ago and prints the dates that really come back."""
+    now = datetime.now(ET)
+    a = pd.Timestamp(now.strftime("%Y-%m-%d")) - timedelta(days=364)
+    a -= timedelta(days=int(a.dayofweek))                            # a Monday
+    b, trading = a + timedelta(days=5), "https://api.alpaca.markets"
+    A, B, res = f"{a:%Y-%m-%d}", f"{b:%Y-%m-%d}", {}
+    print(f"\n=== CAN IT BE PULLED BY DATE? Asking each source for {A} to {B} ===")
+
+    def show(name, fn):
+        try:
+            when, note = fn()
+        except Exception as e:                                        # one refusing site must not stop the table
+            when, note = [], str(e)[:110]
+        when = sorted(str(w)[:10] for w in when if w)
+        inside = [w for w in when if A <= w <= B]
+        res[name] = bool(inside)
+        print(f"  {'YES' if inside else 'NO ':3s}  {name:38s} " + (f"{len(when):,} rows dated {when[0]} to {when[-1]}" if when else "nothing came back") + (f" | {note}" if note else ""), flush=True)
+
+    first = lambda j, k, s: (j.get(k) or {}).get(s) or []
+    t = lambda path, k, s="SPY", **p: lambda: ([r.get("t") or r.get("d") for r in first(get(path, {"symbols": s, "start": A, "end": B, "limit": 1000, **p}), k, s)], "")
+    show("Stock daily bars", t("/v2/stocks/bars", "bars", timeframe="1Day", feed="sip"))
+    show("Stock 5-minute bars", t("/v2/stocks/bars", "bars", timeframe="5Min", feed="sip"))
+    show("Stock auctions", t("/v2/stocks/auctions", "auctions"))
+    show("Stock bid/ask", t("/v2/stocks/quotes", "quotes", feed="sip"))
+    show("Alpaca (Benzinga) news", lambda: ([n["created_at"] for n in get("/v1beta1/news", {"symbols": "SPY", "start": A, "end": B, "limit": 50}).get("news") or []], ""))
+    show("Dividends", lambda: ([d.get("ex_date") for d in (get("/v1/corporate-actions", {"types": "cash_dividend", "start": A, "end": B, "limit": 1000}).get("corporate_actions") or {}).get("cash_dividends") or []], ""))
+    chain = []
+
+    def expired():
+        j = get("/v2/options/contracts", {"underlying_symbols": "SPY", "status": "inactive", "expiration_date_gte": B, "expiration_date_lte": f"{b + timedelta(days=9):%Y-%m-%d}", "limit": 10000}, base=trading)
+        chain.extend(j.get("option_contracts") or [])
+        return [c.get("expiration_date") for c in chain], "the contracts themselves"
+    try:
+        expired()
+    except Unavailable as e:
+        print(f"  expired contracts: {e}")
+    occ = None
+    if chain:
+        px = first(get("/v2/stocks/bars", {"symbols": "SPY", "start": A, "end": B, "timeframe": "1Day", "feed": "sip"}), "bars", "SPY")
+        spot = px[-1]["c"] if px else 0
+        occ = min((c for c in chain if c["type"] == "call"), key=lambda c: (abs(float(c["strike_price"]) - spot), c["expiration_date"]))["symbol"]
+    if occ:
+        print(f"  (option rows use one expired contract: {occ})")
+        show("Option price bars", t("/v1beta1/options/bars", "bars", occ, timeframe="1Day"))
+        show("Option trades (sweeps, blocks)", t("/v1beta1/options/trades", "trades", occ))
+        show("Option bid/ask/size (spread, depth)", t("/v1beta1/options/quotes", "quotes", occ))
+        with_oi = [c for c in chain if c.get("open_interest") is not None]
+        d = sorted({c.get("open_interest_date") or "" for c in with_oi})
+        print(f"  {'YES' if with_oi else 'NO ':3s}  {'Open interest, expired contracts':38s} {len(with_oi):,} of {len(chain):,} have it" + (f", dated {d[0]} to {d[-1]} (one number per contract, its last)" if with_oi else ""))
+        res["expired_oi"] = bool(with_oi)
+    lo = f"{now + timedelta(days=7):%Y-%m-%d}"
+    show("Open interest, listed contracts", lambda: ([c.get("open_interest_date") for c in get("/v2/options/contracts", {"underlying_symbols": "SPY", "status": "active", "expiration_date_gte": lo, "limit": 1000, "start": A, "end": B, "date": A}, base=trading).get("option_contracts") or []], "sent start, end and date"))
+    show("Option snapshot (Greeks, IV, quote age)", lambda: ([(s.get("latestQuote") or {}).get("t") for s in (get("/v1beta1/options/snapshots/SPY", {"feed": "opra", "limit": 100, "expiration_date_gte": lo, "start": A, "end": B, "date": A}).get("snapshots") or {}).values()], "sent start, end and date"))
+    show("Google News", lambda: ([i[0] for i in google("NVDA stock", a, b)], ""))
+    show("Reddit/StockTwits through Google", lambda: ([i[0] for i in google(google_queries("NVDA")["social"], a, b)], ""))
+    ua = {"User-Agent": "Mozilla/5.0"}
+    try:                                                              # the same browser-style client the scanner uses for these sites
+        from curl_cffi import requests as browser
+        web = lambda url, **p: browser.get(url, params=p, impersonate="chrome", timeout=20)
+    except ImportError:
+        print("  (curl_cffi is not installed, so Reddit and similar sites may refuse:  pip install curl_cffi)")
+        web = lambda url, **p: requests.get(url, params=p, headers=ua, timeout=20)
+
+    def rss(url, **p):
+        r = web(url, **p)
+        if r.status_code != 200:
+            raise ValueError(f"HTTP {r.status_code}")
+        got = []
+        for raw in re.findall(r"<(?:pubDate|published|updated)>([^<]+)<", r.text):
+            w = pd.to_datetime(raw, utc=True, errors="coerce")
+            got.append(None if pd.isna(w) else w)
+        return got, "date words sent in the search"
+
+    def yahoo():
+        r = web("https://query1.finance.yahoo.com/v1/finance/search", q="NVDA", newsCount=50, quotesCount=1, period1=int(a.timestamp()), period2=int(b.timestamp()))
+        if r.status_code != 200:
+            raise ValueError(f"HTTP {r.status_code}")
+        return [pd.Timestamp(n["providerPublishTime"], unit="s") for n in r.json().get("news") or [] if n.get("providerPublishTime")], "sent start and end"
+
+    def twits():
+        url = "https://api.stocktwits.com/api/2/streams/symbol/NVDA.json"
+        r = web(url)
+        if r.status_code != 200:
+            raise ValueError(f"HTTP {r.status_code}")
+        m = r.json().get("messages") or []
+        old = web(url, max=int(m[-1]["id"] * 0.9))
+        got = (old.json().get("messages") or []) if old.status_code == 200 else []
+        return [x["created_at"] for x in got], "asked for much older message numbers; any past date here means it can be paged back"
+    show("Yahoo Finance search", yahoo)
+    show("Bing News", lambda: rss("https://www.bing.com/news/search", q=f"NVDA stock after:{A} before:{B}", format="rss"))
+    show("Seeking Alpha feed", lambda: rss("https://seekingalpha.com/api/sa/combined/NVDA.xml"))
+    show("Reddit search feed", lambda: rss("https://www.reddit.com/r/options/search.rss", q=f"NVDA after:{A} before:{B}", restrict_sr="on", sort="new", limit=100))
+    show("StockTwits stream", twits)
+    print("Paste this whole table back to me.")
+    return res
+
+
 def show_history(H):
-    print(f"\n=== YOUR SAVED SCANNER HISTORY (each metric needs {MIN_SAVED_DAYS} trading days before it can be tested) ===")
+    print(f"\n=== HISTORY BY DATE AND FROM YOUR SAVED FILES (each metric needs {MIN_SAVED_DAYS} trading days before it can be tested) ===")
     if H.empty:
-        print("  Nothing found yet. Run  python scanner_v10.py --news  and  python ml_v10.py --record  every trading day.")
+        print("  Nothing found yet. Run  python ml_v10.py --news-history  once, and  python ml_v10.py --record  every trading day.")
         return
     days = H.index.get_level_values("date")
     print(f"  {days.min():%Y-%m-%d} to {days.max():%Y-%m-%d}, {H.index.get_level_values('sym').nunique()} tickers")
@@ -1063,7 +1539,7 @@ def show_history(H):
 
 
 def try_saved(X, H):
-    """Do the saved metrics improve the move-size forecast on later dates? Returns {ticker: adjustment} only if they do."""
+    """Do these metrics improve the move-size forecast on later dates? Each source is tested by itself. Returns {ticker: adjustment} from those that pass."""
     show_history(H)
     dates = np.sort(X.date.unique())
     if H.empty:
@@ -1071,46 +1547,60 @@ def try_saved(X, H):
     T = H.reset_index()
     at = np.searchsorted(dates, T.date.to_numpy().astype(dates.dtype))      # a weekend save counts for the next trading day
     T = T[at < len(dates)].assign(date=dates[at[at < len(dates)]]).groupby(["date", "sym"], as_index=False).last()
-    cols = [k for k in SAVED if T.date[T[k].notna()].nunique() >= MIN_SAVED_DAYS]
-    if not cols:
+    ready = [k for k in SAVED if T.date[T[k].notna()].nunique() >= MIN_SAVED_DAYS]
+    if not ready:
         return {}
-    T[cols] = T[cols] - T.groupby("date")[cols].transform("median")          # each ticker against that day's typical ticker
+    T[ready] = T[ready] - T.groupby("date")[ready].transform("median")       # each ticker against that day's typical ticker
     o = load(OOF_FILE)
-    d = o.merge(X[["date", "sym", "fv"]], on=["date", "sym"]).merge(T[["date", "sym"] + cols], on=["date", "sym"]).dropna(subset=cols, how="all")
-    d["miss"] = d.fv - np.log(d[f"vol{HORIZON}"] / 252 ** 0.5)
-    d = d.dropna(subset=["miss"])
-    d["miss"] -= d.groupby("date").miss.transform("median")
-    days = np.sort(d.date.unique())
+    D = o.merge(X[["date", "sym", "fv"]], on=["date", "sym"]).merge(T[["date", "sym"] + ready], on=["date", "sym"])
+    D["miss"] = D.fv - np.log(D[f"vol{HORIZON}"] / 252 ** 0.5)
+    D = D.dropna(subset=["miss"])
     model = lambda: make_pipeline(SimpleImputer(strategy="constant", fill_value=0.0), StandardScaler(), Ridge(200))
-    parts = []
-    for i in range(60, len(days), 10):
-        tr, te = d[d.date <= days[i - HORIZON - 1]], d[d.date.isin(days[i:i + 10])]
-        if len(tr) >= 300:
-            fix = model().fit(tr[cols], tr.miss).predict(te[cols])
-            parts.append(pd.Series((te.miss ** 2 - (te.miss - fix) ** 2).to_numpy(), index=te.date.to_numpy()))
-    if not parts:
-        print("  Not enough finished forecasts to test yet.")
+
+    def usable(cols):
+        d = D.dropna(subset=cols, how="all").copy()
+        d["miss"] -= d.groupby("date").miss.transform("median")
+        return d
+    passed, left = [], list(ready)
+    for name, starts in GROUPS.items():
+        cols = [k for k in left if k.startswith(starts)]
+        left = [k for k in left if k not in cols]
+        if not cols:
+            continue
+        d, parts = usable(cols), []
+        days = np.sort(d.date.unique())
+        for i in range(60, len(days), 10):
+            tr, te = d[d.date <= days[i - HORIZON - 1]], d[d.date.isin(days[i:i + 10])]
+            if len(tr) >= 300:
+                fix = model().fit(tr[cols], tr.miss).predict(te[cols])
+                parts.append(pd.Series((te.miss ** 2 - (te.miss - fix) ** 2).to_numpy(), index=te.date.to_numpy()))
+        if not parts:
+            print(f"  {name}: not enough finished forecasts to test yet.")
+            continue
+        g = pd.concat(parts).groupby(level=0).mean()
+        b = g.groupby(np.arange(len(g)) // 10).mean()                         # ten-day blocks, because five-day results overlap
+        t = float(b.mean() / (b.std() / math.sqrt(len(b)))) if len(b) >= 5 and b.std() > 0 else 0.0
+        used = t > 2.5
+        print(f"  {name}: fair test on {len(g)} later days: t {t:+.1f} -> " + ("improves the move-size forecast: USED" if used else "no proven improvement: NOT used"))
+        passed += cols if used else []
+    if not passed:
         return {}
-    g = pd.concat(parts).groupby(level=0).mean()
-    b = g.groupby(np.arange(len(g)) // 10).mean()                             # ten-day blocks, because five-day results overlap
-    t = float(b.mean() / (b.std() / math.sqrt(len(b)))) if len(b) >= 5 and b.std() > 0 else 0.0
-    used = t > 2.3
-    print(f"  Fair test on {len(g)} later days: t {t:+.1f} -> " + ("they improve the move-size forecast: USED" if used else "no proven improvement yet: NOT used"))
-    if not used:
-        return {}
-    now = T[T.date == dates[-1]].dropna(subset=cols, how="all")
-    return dict(zip(now.sym, np.exp(np.clip(model().fit(d[cols], d.miss).predict(now[cols]), -0.3, 0.3)))) if len(now) else {}
+    d, now = usable(passed), T[T.date == dates[-1]].dropna(subset=passed, how="all")
+    return dict(zip(now.sym, np.exp(np.clip(model().fit(d[passed], d.miss).predict(now[passed]), -0.3, 0.3)))) if len(now) else {}
 
 
 def part_a(retest):
     P, x = gather()
     X, fe = make_table(P, x)
-    print(f"  {X.sym.nunique()} tickers, {len(X):,} rows, {len(fe)} inputs, {str(X.date.min())[:10]} to {str(X.date.max())[:10]}. Testing...", flush=True)
+    print(f"  {X.sym.nunique()} tickers, {len(X):,} rows, {len(fe)} inputs, {str(X.date.min())[:10]} to {str(X.date.max())[:10]}.", flush=True)
+    per = X.groupby("sym").size()
+    print(f"  Training days per ticker: typical {int(per.median()):,}, most {int(per.max()):,}, fewest {int(per.min()):,}. Testing...", flush=True)
     old = (load(MODEL_FILE) or {}).get("test")
     fresh = old and not retest and OOF_FILE.exists() and time.time() - old["tested_at"] < RETEST_DAYS * 86400 and old["features"] == fe
     t = old if fresh else test_stock(X, fe)
     report_stock(t)
-    extra = try_saved(X, saved_history())
+    google_history(False)
+    extra = try_saved(X, dated_history(expired_oi()))
     m = fit_stock(X, fe)
     live = X[X.date == X.date.max()].copy()
     v, p, _ = predict_stock(m, live, fe)
@@ -1141,12 +1631,13 @@ def option_bars(job):
 def run_jobs(name, jobs):
     t0, done, last = time.time(), 0, 0.0
     with ThreadPoolExecutor(8) as ex:
-        for job, res in zip(jobs, ex.map(option_bars, jobs)):
-            done += 1
-            if time.time() - last > 15 or done == len(jobs):
-                last = time.time()
-                print(f"  {name}: {done:,} of {len(jobs):,} ({last - t0:.0f}s)", flush=True)
-            yield job, res
+        for i in range(0, len(jobs), 64):                           # small batches, so saved files do not pile up in memory
+            for job, res in zip(jobs[i:i + 64], ex.map(option_bars, jobs[i:i + 64])):
+                done += 1
+                if time.time() - last > 15 or done == len(jobs):
+                    last = time.time()
+                    print(f"  {name}: {done:,} of {len(jobs):,} ({last - t0:.0f}s)", flush=True)
+                yield job, res
 
 
 def closes(adjust):
@@ -1301,14 +1792,15 @@ def collect():
     days = sorted(set().union(*[set(v) for v in px.values()]))[:-1]      # the last day may be unfinished
     pos = {d: i for i, d in enumerate(days)}
     s = pd.Series(days, index=pd.to_datetime(days))
-    signal = s.groupby(s.index.to_period("W")).last().tolist()
+    weekly = s.groupby(s.index.to_period("W")).last().tolist()           # the exam uses these days only, so trades are not counted five times
+    signal = days if OPTION_DAYS == "all" else weekly
     cands = candidates(px, days, signal, fc)
     by = {}
     for day, occ in cands:
         by.setdefault(day, []).append(occ)
     nxt = lambda d: (pd.Timestamp(d) + timedelta(days=1)).strftime("%Y-%m-%d")
     jobs = [("1Day", d, nxt(d), tuple(o[i:i + 100])) for d, o in by.items() for i in range(0, len(o), 100)]
-    print(f"Part 1 of 2: which of {len(cands):,} possible contracts really traded, {days[0]} to {days[-1]}")
+    print(f"Part 1 of 2: which of {len(cands):,} possible contracts really traded, {len(signal)} days, {days[0]} to {days[-1]}")
     live, chain = [], []
     for job, res in run_jobs("checked", jobs):
         for occ, bars in res.items():
@@ -1333,7 +1825,7 @@ def collect():
             for occ, bars in res.items():
                 yield occ, cands[(job[1], occ)], bars
 
-    return dict(px=px, split=split, days=days, pos=pos, fc=fc, cands=cands, chain=chain), stream()
+    return dict(px=px, split=split, days=days, pos=pos, fc=fc, cands=cands, chain=chain, weekly=set(weekly)), stream()
 
 
 def greeks(S, K, T, v, call):
@@ -1377,7 +1869,7 @@ def chain_signals(x):
     e["near_far_iv"] = np.log(g.transform("first") / g.transform("last"))
     w = d.groupby(["day", "sym"]).apply(lambda z: pd.Series(dict(
         put_call_volume=math.log((z.vol[~z.call.astype(bool)].sum() + 50) / (z.vol[z.call.astype(bool)].sum() + 50)), stock_iv=z.iv.median())), include_groups=False).reset_index()
-    w["iv_rank"] = w.sort_values("day").groupby("sym").stock_iv.transform(lambda z: z.rolling(27, min_periods=9).rank(pct=True))
+    w["iv_rank"] = w.sort_values("day").groupby("sym").stock_iv.transform(lambda z: z.rolling(*((135, 45) if OPTION_DAYS == "all" else (27, 9))).rank(pct=True))
     return e.set_index(["day", "sym", "exp"])[["chain_iv", "put_call_iv", "near_far_iv"]].to_dict("index"), w.set_index(["day", "sym"]).to_dict("index")
 
 
@@ -1440,8 +1932,8 @@ def morning_quotes(need):
 
 OPTION = ["iv", "delta", "gamma_move", "theta_pct", "vega_pct", "rho_pct", "z", "touch", "otm_pct", "breakeven_pct", "dte", "log_price", "log_volume", "vs_opt_vwap", "opt_range",
           "iv_vs_ml7", "iv_vs_ml9", "iv_vs_yz", "iv_vs_chain", "iv_rank", "put_call_iv", "near_far_iv", "put_call_volume", "bs_vs_price", "bs_vs_price_yz", "bs_prob_itm", "bs_prob_profit", "blend_edge", "blend_odds", "blend_iv",
-          "uoa_usd", "uoa_sweeps", "uoa_blocks", "uoa_multileg", "uoa_buying", "opt_trade_size", "earnings_inside", "exdiv_inside"]
-MORNING = ["m_gap", "m_pm_range", "m_pm_volume", "m_orb", "m_orb_range", "m_vs_vwap", "m_rvol", "m_spy", "m_qqq", "m_trigger", "m_news", "m_vader", "m_nbbo_spread", "m_nbbo_imbalance"]
+          "uoa_usd", "uoa_sweeps", "uoa_blocks", "uoa_multileg", "uoa_buying", "opt_trade_size", "earnings_inside", "exdiv_inside", "flow_agrees"]
+MORNING = ["m_checks", "m_gap", "m_pm_range", "m_pm_volume", "m_orb", "m_orb_range", "m_vs_vwap", "m_rvol", "m_spy", "m_qqq", "m_trigger", "m_news", "m_vader", "m_nbbo_spread", "m_nbbo_imbalance"]
 
 
 def build_contracts(P, x, X, fe):
@@ -1484,7 +1976,7 @@ def build_contracts(P, x, X, fe):
     stock = {(d, s): row for d, s, row in zip(S.date.dt.strftime("%Y-%m-%d"), S.sym, S[fe].to_numpy())}
     morn = morning_signals(P, x)
     signed = np.array([f in SIGNED for f in fe])
-    nan, rows = float("nan"), []
+    nan, rows, facts, col = float("nan"), [], [], {}
     for occ, c, res, today in kept:
         day, sym, S0, K, call = c["day"], c["sym"], c["spot"], c["strike"], c["call"]
         s = stock.get((day, sym))
@@ -1520,15 +2012,31 @@ def build_contracts(P, x, X, fe):
         ahead = dv2[sym][q0 + 1:q0 + 1 + n] if q0 is not None else []
         # what really happened, for teaching only: never an input
         f["real_vol"] = math.log(float(np.mean(ahead)) * 252) / 2 if len(ahead) == n and np.isfinite(ahead).all() and np.mean(ahead) > 0 else nan
-        f["done"], f["left"], f["spot"] = c["exp"], n, S0
+        f["left"], f["spot"] = n, S0
         f["old_edge"] = math.log(vol_for(old[(day, sym)], n) / iv) if (day, sym) in old else nan
         f["chain_iv"] = ce.get("chain_iv", iv)
         f["m_trigger"] = m.get("up_trigger" if call else "down_trigger", nan)
+        # the scanner's own verdicts, rebuilt for the past date: 6 of the 7 checks (the 7th needs the option's bid/ask) and options flow for or against the trade
+        rs = (st.get("rsi", 0) + 0.5) * 100
+        checks = [f["m_trigger"] >= 0, f.get("m_vs_vwap", nan) >= 0, f.get("m_spy", nan) >= 0, f.get("m_qqq", nan) >= 0, m.get("m_rvol", nan) >= math.log(1.2), rs <= 70 if call else rs >= 30]
+        f["m_checks"] = float(sum(checks)) if m else nan
+        pc = cs.get("put_call_volume", nan)
+        f["flow_agrees"] = sgn * (1.0 if pc <= math.log(0.70) else -1.0 if pc >= math.log(1.15) else 0.0) if pc == pc else nan
         f.update({"s_" + k: v for k, v in zip(fe, np.where(signed, s * sgn, s))})
-        rows += [dict(r, contract=occ, **f) for r in res]
+        v = np.full(len(fe) + 120, np.nan, dtype="float32")                   # one compact row per contract: every day would not fit in memory otherwise
+        for k, u in f.items():
+            v[col.setdefault(k, len(col))] = u
+        rows += [dict(r, contract=occ, done=c["exp"], weekly=day in c9["weekly"], fact=len(facts)) for r in res]
+        facts.append(v)
     if not rows:
         raise SystemExit("No contract could be matched with a stock forecast.")
-    t = pd.DataFrame(rows).replace([np.inf, -np.inf], np.nan)
+    r = pd.DataFrame(rows)
+    for k in ("contract", "sym", "exp", "type", "plan", "done", "day", "exit"):
+        r[k] = r[k].map({v: v for v in r[k].unique()})               # one copy of each text, not one per row
+    f = np.vstack(facts)[:, :len(col)]
+    rows, facts, kept, contracts = None, None, None, None
+    f[~np.isfinite(f)] = np.nan
+    t = pd.concat([r.drop(columns=[k for k in r if k in col] + ["fact"]), pd.DataFrame(f[r.fact.to_numpy()], columns=list(col))], axis=1)
     for k in OPTION + MORNING:
         if k not in t:
             t[k] = np.nan
@@ -1620,28 +2128,29 @@ def price_with(z, vol):
 
 
 def walk_forward(t, sets):
-    weeks = sorted(t.day.unique())
+    weeks = sorted(t.day[t.weekly].unique())
     if len(weeks) < FIRST_TRAIN_WEEKS + 40:
         raise SystemExit(f"Only {len(weeks)} weeks of option history: need at least {FIRST_TRAIN_WEEKS + 40}.")
+    lean = ["day", "sym", "exp", "done", "real_vol", "ml9_vol", "chain_iv", "s_yz", "contract", "spot", "strike", "left", "type", "log_price", "iv"]       # small copies only: the full table is large
     out, trust = [], []
     for i in range(FIRST_TRAIN_WEEKS, len(weeks), BLOCK_WEEKS):
         block = weeks[i:i + BLOCK_WEEKS]
         t["blend_edge"], t["blend_odds"], t["blend_iv"] = np.nan, np.nan, np.nan
-        got = blend_vol(t[t.day < block[0]], t[t.day.isin(block)])
+        got = blend_vol(t.loc[t.day < block[0], lean], t.loc[t.day.isin(block), lean])
         if got:
-            one = t[t.day <= block[-1]].drop_duplicates(["day", "contract"])
+            one = t.loc[t.day <= block[-1], lean].drop_duplicates(["day", "contract"])
             v = got[0](one)
             pr = price_with(one, v)
             j = pd.MultiIndex.from_arrays([one.day, one.contract])
             at = j.get_indexer(pd.MultiIndex.from_arrays([t.day, t.contract]))
             ok = at >= 0
             t.loc[ok, "blend_edge"], t.loc[ok, "blend_odds"], t.loc[ok, "blend_iv"] = pr[at[ok], 0], pr[at[ok], 1], np.log(v / one.iv.to_numpy())[at[ok]]
-            te1 = t[t.day.isin(block)]
+            te1 = t.loc[t.day.isin(block), lean]
             trust.append(te1.assign(guess=got[2]).drop_duplicates(["day", "sym", "exp"])[["day", "real_vol", "ml9_vol", "chain_iv", "guess"]].dropna().assign(**{f"w_{k}": w for k, w in got[1].items()}))
         parts = {}
         for plan in PLANS:                                          # learn from trades already closed
-            p = t[t.plan == plan]
-            tr, te = p[p.exit < block[0]], p[p.day.isin(block)].copy()
+            own = t.plan == plan
+            tr, te = t[own & (t.exit < block[0])], t[own & t.day.isin(block)].copy()
             if te.empty or len(tr) < 1000:
                 continue
             for name, cols in sets.items():
@@ -1729,7 +2238,11 @@ def judge(o, cut):
     x = show("ML 10's top 20%  (decides)", f9)
     show("older ML's top 20%", f8)
     show("everything", f)
-    v = "untested" if x is None else "passed" if x["lo"] > 0 and x["usd"] > 0 else "failed"
+    early, late = rk["ml9"]["early"][1], rk["ml9"]["late"][1]
+    steady = early > 1 and late > 2                                  # one lucky stretch is not enough: the ranking must work before AND after the cut
+    v = "untested" if x is None else "passed" if x["lo"] > 0 and x["usd"] > 0 and steady else "failed"
+    if x and x["lo"] > 0 and not steady:
+        print(f"  Profitable here, but the ranking was not steady (t {early:+.1f} before, {late:+.1f} after; needs above 1 and 2): this looks like luck.")
     out = dict(verdict=v, cut=cut, dte=r, plan=plan, chosen_on=s, final=x, ranking=rk)
     if x:
         lo, hi = gap_bounds(f9, f8)
@@ -1750,7 +2263,7 @@ def part_b(P, x, X, fe):
     every = OPTION + MORNING + ["call", "ml9_vol", "ml9_up"] + ["s_" + f for f in fe]
     print(f"{t.contract.nunique():,} contracts, {len(t) // len(PLANS):,} trades, {t.day.min()} to {t.day.max()}, {len(every)} inputs. Training...", flush=True)
     coverage(t, fe)
-    weeks = sorted(t.day.unique())
+    weeks = sorted(t.day[t.weekly].unique())
     o = walk_forward(t, {"ml9": every})
     out = judge(o, weeks[int(len(weeks) * 0.6)])
     o.to_csv("ml_v10_trades.csv", index=False)
@@ -1760,16 +2273,16 @@ def part_b(P, x, X, fe):
 # ================================================================ which report metrics are used
 REPORT = [("Delta / Gamma / Theta / Vega / Rho", ["delta", "gamma_move", "theta_pct", "vega_pct", "rho_pct"]), ("Implied volatility, IV/RV, YZ", ["iv", "iv_vs_yz", "s_yz"]),
           ("IV skew, IV rank, near/far IV", ["put_call_iv", "iv_rank", "near_far_iv"]), ("Black-Scholes price and odds", ["bs_vs_price", "bs_prob_itm", "bs_prob_profit"]),
-          ("Touch odds, % OTM, breakeven", ["touch", "otm_pct", "breakeven_pct"]), ("P/C volume", ["put_call_volume"]), ("Option volume, OptVWAP", ["log_volume", "vs_opt_vwap"]),
+          ("Touch odds, % OTM, breakeven", ["touch", "otm_pct", "breakeven_pct"]), ("P/C volume, flow bias / divergence", ["put_call_volume", "flow_agrees"]), ("Scanner checks passed (6 of the 7)", ["m_checks"]), ("Option volume, OptVWAP", ["log_volume", "vs_opt_vwap"]),
           ("UOA dollars, sweeps, blocks", ["uoa_usd", "uoa_sweeps", "uoa_blocks"]), ("Days to expiration", ["dte"]), ("Earnings inside the trade (estimated date)", ["s_to_earn", "earnings_inside"]),
           ("Ex-dividend risk", ["s_to_exdiv", "exdiv_inside"]), ("RSI(14), RVOL", ["s_rsi", "s_volz", "m_rvol"]), ("15-min ORB, session VWAP", ["m_orb", "m_orb_range", "m_vs_vwap", "s_orb_break"]),
           ("Price trigger, prior day high/low", ["m_trigger", "s_vs_pdh", "s_vs_pdl"]), ("SPY / QQQ alignment", ["m_spy", "m_qqq", "s_spy_sma20"]),
           ("Overnight gap, pre-market range", ["m_gap", "m_pm_range", "m_pm_volume"]), ("After-hours range", ["s_ah_range", "s_ah_move"]), ("Stock bid/ask spread and imbalance", ["m_nbbo_spread", "m_nbbo_imbalance"]),
           ("Closing auction (MOC), trade surge", ["s_moc", "s_trade_surge"]), ("Screener movers / most active", ["s_mover_rank", "s_active_rank"]),
-          ("VADER news sentiment (Alpaca/Benzinga)", ["s_vader1", "s_vader5", "m_vader"]), ("Synthetic VIX, trend regime", ["s_vix", "s_trend_eff"]), ("Bitcoin risk proxy", ["s_btc1", "s_btc5"]),
-          ("All 24 of the old model's inputs", ["s_macd", "s_ema9_21", "s_bb_width", "s_atr_pct", "s_sma10", "s_hi20", "s_rs_spy5"])]
-NO_HISTORY = "open interest, P/C OI, Vol/OI, VCO, option bid/ask depth, real option spread, quote age, penny tick (your own saved copies are tested separately once there are enough days); " \
-             "Yahoo, Google, Bing, Reddit, Seeking Alpha and StockTwits sentiment (same: only your saved copies); Global Stock v3 (your account gets a 403)"
+          ("VADER news sentiment (Alpaca/Benzinga)", ["s_vader1", "s_vader5", "m_vader"]), ("Synthetic VIX, trend regime", ["s_vix", "s_trend_eff"]), ("Bitcoin and Ethereum", ["s_btc1", "s_btc5", "s_btc_vol", "s_eth5"]), ("Splits", ["s_since_split"]), ("Stock bid/ask, every day since 2019", ["s_q_spread", "s_q_tilt"]),
+          ("All 24 of the old model's inputs", ["s_macd", "s_ema9_21", "s_bb_width", "s_atr_pct", "s_sma10", "s_hi20", "s_rs_spy5", "s_vol_chg", "s_vol_z20"])]
+NO_HISTORY = "daily open interest, P/C OI, Vol/OI, VCO, option bid/ask depth, real option spread and quote age for a past date, penny tick; Global Stock v3 (your account gets a 403). " \
+             "Google News, expired-contract open interest and your own saved files are tested separately in Part A. To see what your account can return: python ml_v10.py --check-dates"
 
 
 def coverage(t, fe):
@@ -1777,7 +2290,21 @@ def coverage(t, fe):
     for name, cols in REPORT:
         have = [t[c].notna().mean() if c in t else 0.0 for c in cols]
         print(f"  {name:44s} {np.mean(have):5.0%}" + ("" if min(have) > 0 else "   missing: " + ", ".join(c for c, h in zip(cols, have) if h == 0)))
-    print("  Not usable for training, no history on Alpaca: " + NO_HISTORY)
+    print("  Not in this table: " + NO_HISTORY)
+
+
+def download():
+    """Everything the ML learns from, by date, without training."""
+    P, _ = gather()
+    expired_oi()
+    if any((CACHE / n).exists() for n in ("ml_v7_past_forecasts.pkl", "ml_v9_past_forecasts.pkl", OOF_FILE.name)):
+        print("\nOption prices, every trading day (Alpaca's option history starts in February 2024)", flush=True)
+        _, contracts = collect()
+        n = sum(1 for _ in contracts)
+        print(f"  {n:,} contract histories saved")
+    else:
+        print("Option prices are downloaded by the full run, because the stock forecasts decide which contracts to ask for.")
+    print("Download finished. Now run  python ml_v10.py --retest")
 
 
 def record():
@@ -1819,15 +2346,23 @@ def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     t0 = time.time()
     if "--history" in argv:
-        return show_history(saved_history())
+        return show_history(dated_history())
+    if "--news-history" in argv:
+        return google_history(True)
     load_env()
     if not os.environ.get("ALPACA_API_KEY") or not os.environ.get("ALPACA_SECRET_KEY"):
         raise SystemExit("Set ALPACA_API_KEY and ALPACA_SECRET_KEY in this terminal, or in a .env file in this folder.")
     for d in (STORE, STORE9):
         d.mkdir(parents=True, exist_ok=True)
+    if "--check-dates" in argv:
+        check_dates()
+        return None
     if "--record" in argv:
         return record()
     try:
+        if "--download" in argv:
+            download()
+            return print(f"\nDone in {(time.time() - t0) / 60:.1f} minutes.")
         a = part_a("--retest" in argv)
         if "--stock" not in argv:
             part_b(*a)
@@ -1837,4 +2372,7 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        os._exit(print("\nStopped. Everything finished so far is saved; run the same command to continue.") or 1)
