@@ -2542,6 +2542,9 @@ def load_ml_v7(now_est: datetime) -> str:
     _ML7.update(m)
     _ML7["name"] = _name
     bt = Path("cache") / "option_backtest_v7.json"
+    own = Path("ml_v10_result.json")
+    if _name == "ML V10":                                            # shown in the report: ML 10's own test, not an older one's
+        _ML7["result"] = json.loads(own.read_text()).get("verdict", "untested") if own.exists() else "untested"
     _ML7["opt"] = json.loads(bt.read_text()).get("verdict", "untested") if bt.exists() else "untested"
     return f"[{_name}] {len(m['tickers'])} forecasts, data through {m['last_bar']} | move size: {'ON' if m['vol_ok'] else 'off'} | direction: {'ON' if m['dir_ok'] else 'off (no proven edge)'} | option backtest: {_ML7['opt']}"
 
@@ -3011,7 +3014,7 @@ def format_console_banner(
             f"Auto-Filter Mode: {filter_note}",
             f"Saved extended-hours 5m cache ({telemetry['bars_count']} bars, prepost=True): {telemetry['csv_5m']}",
             f"Saved Top 60 Tickets CSV: {tickets_csv}",
-            f"PDF ({n_contracts} Highest-Grossing Contracts + {n_vader} VADER Articles) -> {pdf_out}",
+            f"PDF Generated ({n_contracts} Highest-Grossing Contracts + {n_vader} VADER Articles) -> {pdf_out}" if build_pdf else "PDF skipped (build_pdf = False)",
         ]
     )
 
@@ -3042,6 +3045,7 @@ def format_console_fidelity_ticket(c: pd.Series) -> str:
         box_line(f"   * LIVE CHECKS:   {c['auto_check_summary']}"),
         box_line(f"   * PRICE TRIGGER: {c['price_rule']}"),
         box_line(f"   * EXTRA CHECKS:  {c['extra_guard']}"),
+        *[box_line(x) for x in ml_tools_lines(c)],
         box_line(f"   * INVALIDATION:  {c['inval_rule']}"),
         box_line(f"   * EXT-HRS RULE:  {c['ext_opt_broker_note']}"),
         box_line(f"   * ENTRY (EST):   {c['entry_est']} | INTRADAY EXIT: {c['intraday_exit_est']} | TARGET EXIT: {c['exit_est']}"),
@@ -3108,13 +3112,60 @@ def format_watchlist_json_list(
 # ==============================================================================
 # GROUP 4: LANDSCAPE REPORTLAB PDF (EXACT V18 LAYOUT — ALL 6 SECTIONS + 3B)
 # ==============================================================================
+def ml_tools(c: Any) -> List[str]:
+    """The newer per-contract numbers, each marked [GOOD], [MODERATE] or [BAD]; colorize_metric_text() colors them."""
+    def num(k: str, d: float = 0.0) -> float:
+        v = pd.to_numeric(c.get(k), errors="coerce")
+        return float(v) if pd.notna(v) else d
+
+    def rate(v: float, good: float, bad: float) -> str:
+        return "[GOOD]" if v >= good else "[BAD]" if v <= bad else "[MODERATE]"
+    money = lambda v: f"{'-' if v < 0 else '+'}${abs(v):,.2f}"
+    win, need, ev, small = num("win_prob"), num("breakeven_prob"), num("ev_usd"), max(1.0, 0.02 * num("total_cost"))
+    if need <= 0:
+        return ["ML Move: N/A"]
+    out = [f"Odds: {win:.0f}% vs {need:.0f}% needed {rate(win - need, 1, -1)}", f"EV: {money(ev)} {rate(ev, small, -small)}"]
+    ml, iv, edge = num("vol_forecast_pct"), num("implied_vol_pct"), num("vol_edge_usd")
+    if ml > 0 and iv > 0:
+        out += [f"ML Move: {ml:.0f}% vs Market {iv:.0f}% {rate(ml / iv, 1.10, 0.90).replace('[MODERATE]', '[FAIR VALUE]')}", f"Edge: {money(edge)} {rate(edge, small, -small)}"]
+    else:
+        out.append("ML Move: N/A")
+    age = num("quote_age_sec", -1)
+    if age >= 0:
+        n = f"{age:.0f}s" if age < 120 else f"{age / 60:.0f}m" if age < 7200 else f"{age / 3600:.0f}h" if age < 172800 else f"{age / 86400:.0f}d"
+        live = str(c.get("session_tag", "")) in ("INTRADAY", "BUY_AT_OPEN")
+        out.append(f"Quote Age: {n} " + (rate(-age, -60, -600) if live else "[MARKET CLOSED]"))
+    if num("sip_vwap") > 0:                                          # share of the stock's bid + ask size that is on the bid
+        buy = num("stock_nbbo_imbal", 0.5)
+        out.append(f"Stock Buyers: {buy * 100:.0f}% " + rate(round(buy if c.get("type") == "CALL" else 1 - buy, 4), 0.60, 0.40))
+    return out + [f"Hold: {num('hold_days'):.1f}d"]
+
+
+def ml_tools_text(c: Any) -> str:
+    return " | ".join(ml_tools(c))
+
+
+def ml_tools_lines(c: Any) -> List[str]:
+    """For the fixed-width ticket: a tool is never split over two lines, so it keeps its color."""
+    lines, head = [], "   * ML TOOLS:      "
+    for x in ml_tools(c):
+        if lines and len(lines[-1]) + len(x) + 3 <= BOX_INNER_W:
+            lines[-1] += " | " + x
+        else:
+            lines.append((head if not lines else " " * len(head)) + x)
+    return lines
+
+
 def ml7_headline(full: bool = False) -> str:
     """ML V7 test results for the PDF. Never advertises direction accuracy unless it beat a naive guess."""
     t = _ML7.get("test") or {}
     if not t:
         return "<b>ML V10:</b> no current forecasts loaded (run ml_v10.py)"
-    d = "ON" if _ML7.get("dir_ok") else "OFF (no proven edge)"
-    out = f"<b>{_ML7.get('name', 'ML V10')} Move Size:</b> explains {t['vol_r2']:.0%} vs {t['vol_r2_simple']:.0%} simple formula | <b>Direction:</b> {d} | <b>Option Backtest:</b> {str(_ML7.get('opt', 'untested')).upper()}"
+    d = c_green("ON") if _ML7.get("dir_ok") else c_amber("OFF (no proven edge)")
+    verdict = str(_ML7.get("result") or _ML7.get("opt") or "untested").upper()
+    v = (c_green if verdict == "PASSED" else c_red if verdict == "FAILED" else c_amber)(verdict)
+    size = (c_green if _ML7.get("vol_ok") else c_red)(f"{t['vol_r2']:.0%} vs {t['vol_r2_simple']:.0%} simple formula")
+    out = f"<b>{_ML7.get('name', 'ML V10')} Move Size:</b> explains {size} | <b>Direction:</b> {d} | <b>Option Test:</b> {v}"
     if full:
         out += f" | Volatility up/down vs last month: {t['volup_acc']:.1%} (simple formula {t['volup_simple']:.1%}) | Direction test: {t['dir_acc']:.1%} vs naive {t['dir_naive']:.1%} | Tested {t['first']} to {t['last']}, {t['tickers']} tickers"
     return out
@@ -3201,8 +3252,8 @@ def build_comprehensive_pdf(
         acc_rows.append([
             Paragraph(c_bold(sym), cell_st), Paragraph(str(m7.get("days", "-")), cell_st),
             Paragraph(f"<b>${st['spot']:.2f}</b>/{c_rsi(float(st['rsi_14']))}", cell_st), Paragraph(c_yz(yz), cell_st),
-            *[Paragraph(f"{v:.1f}%" if ok else "-", cell_st) for v in (fc or [0.0] * 4)],
-            Paragraph(f"{chg:+.1f} pts" if ok else "-", cell_st),
+            *[Paragraph(c_yz(v) if ok else c_slate("N/A"), cell_st) for v in (fc or [0.0] * 4)],
+            Paragraph((c_green if chg >= 0.10 * yz else c_red if chg <= -0.10 * yz else c_amber)(f"{chg:+.1f} pts") if ok else c_slate("N/A"), cell_st),
             Paragraph(c_green(stat) if ok else c_slate(stat), cell_st),
         ])
     acc_table = Table(acc_rows, colWidths=[0.7 * inch, 0.6 * inch, 1.3 * inch, 1.0 * inch, 1.05 * inch, 1.05 * inch, 1.05 * inch, 1.05 * inch, 1.05 * inch, 1.6 * inch], repeatRows=1)
@@ -3310,6 +3361,19 @@ def build_comprehensive_pdf(
         ("VALIGN", (0, 0), (-1, -1), "TOP"),
     ]))
     story.append(t1e)
+    story.append(Spacer(1, 0.06 * inch))
+    story.append(Paragraph("1F. Quick Reference: The ML Tools Line on Every Contract", sec_st))
+    t1f = Table([["Tool", "What It Tells You", "GOOD", "MODERATE", "BAD"]] + [[Paragraph(x, cell_st) for x in ({"ML Move vs Market": c_purple, "Quote Age": c_teal}.get(r[0], c_bold)(r[0]), r[1], c_green(r[2]), (c_teal if "fair" in r[3] else c_amber)(r[3]), c_red(r[4]))] for r in [
+        ("Odds vs needed", "Chance of reaching the target before the stop, next to the chance you need just to break even.", "1+ points above", "About even", "1+ points below"),
+        ("EV", "Average dollars per trade if those odds are right, after the spread and fees.", "+2% of cost or more", "Near zero", "-2% of cost or worse"),
+        ("ML Move vs Market", "Yearly volatility ML 10 expects, next to what the option price already assumes.", "10%+ higher: option cheap", "Within 10%: fair value", "10%+ lower: expensive"),
+        ("Edge", "Dollars per contract from that difference.", "+2% of cost or more", "Near zero", "-2% of cost or worse"),
+        ("Quote Age", "How old the option quote is. Gray means the market is closed.", "Up to 60 seconds", "Up to 10 minutes", "Over 10 minutes"),
+        ("Stock Buyers", "Share of the stock's bid and ask size on the bid side. Changes every second: a last look, not a signal.", "60%+ on your side", "40% to 60%", "60%+ against you"),
+        ("5d vs Now (table 1B)", "Expected volatility over 5 days against now. Bigger moves help option buyers.", "10%+ higher", "Within 10%", "10%+ lower"),
+    ]], colWidths=[1.35 * inch, 4.25 * inch, 1.65 * inch, 1.50 * inch, 1.65 * inch], repeatRows=1)
+    t1f.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1e3a8a")), ("TEXTCOLOR", (0, 0), (-1, 0), colors.white), ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"), ("FONTSIZE", (0, 0), (-1, -1), 6.5), ("GRID", (0, 0), (-1, -1), 0.3, colors.HexColor("#cbd5e1")), ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#f8fafc")]), ("VALIGN", (0, 0), (-1, -1), "TOP")]))
+    story.append(t1f)
     story.append(PageBreak())
 
     # --- SECTION 2 ---
@@ -3378,6 +3442,7 @@ def build_comprehensive_pdf(
                 f"<b>Auto-Filter:</b> {colorize_metric_text(c['contract_filter_line'])}<br/>"
                 f"<b>Live Checks:</b> {colorize_metric_text(c['auto_check_summary'])}<br/>"
                 f"<b>Price Trigger:</b> {colorize_metric_text(c['price_rule'])}<br/>"
+                f"<b>ML Tools:</b> {colorize_metric_text(ml_tools_text(c))}<br/>"
                 f"<b>Guardrails:</b> {colorize_metric_text(c['extra_guard'])} | "
                 f"<b>Stop:</b> {colorize_metric_text(c['inval_rule'])}",
                 cell_st,
@@ -3406,7 +3471,7 @@ def build_comprehensive_pdf(
         s3b_rows.append([
             Paragraph(c_bold(str(int(c["rank"]))), cell_st),
             Paragraph(f"<b>{xml_safe(c['ticker'])}</b> {side_p} <b>${c['strike']:.2f}</b><br/>Exp: {exp_lbl} ({int(c['dte'])}d)<br/>{c_bias(c['spread_tier_tag'])} | {sess_lbl}", cell_st),
-            Paragraph(f"{colorize_metric_text(c['conf_gate'])} ({int(c['win_prob'])}%)<br/>{colorize_metric_text(c['live_status'])}<br/>{iv_lbl}", cell_st),
+            Paragraph(f"{colorize_metric_text(c['conf_gate'])} ({int(c['win_prob'])}%)<br/>{colorize_metric_text(c['live_status'])}<br/>{iv_lbl}<br/>{colorize_metric_text(ml_tools_text(c))}", cell_st),
             Paragraph(f"{colorize_metric_text('Cost: $' + format(c['total_cost'], '.2f'))} ({int(c['qty'])}x)<br/><b>Est. Profit:</b> {c_green('+$' + format(c['gross_win'], '.2f') + ' (+' + format(c['roi_pct'], '.0f') + '%)')}<br/>{colorize_metric_text('Hard Stop: -$' + format(abs(c['safety_risk']), '.2f'))}", cell_st),
             Paragraph(action_p, cell_st),
         ])
@@ -3592,7 +3657,8 @@ def build_comprehensive_pdf(
                         f"IV/RV: {c['iv_rv_ratio']:.2f}x (IV:{int(c['iv_pct'])}% vs YZ:{float(c['yz_vol_pct']):.0f}% Fair) | "
                         f"RVOL: {c['extra_guard'].split('|')[0].replace('RVOL:', '').strip()} | "
                         f"{vco_b} | {c['earnings_flag']}"
-                    ),
+                    )
+                    + "<br/>" + colorize_metric_text(ml_tools_text(c)),
                     cell_st,
                 ),
                 Paragraph(
@@ -3994,7 +4060,21 @@ _COLOR_RULES.extend([
     (r"\[HIGH YZ>=120%\]", "#b91c1c"),
     (r"WATCHLIST ONLY|HC-WATCH", "#b45309"),
     (r"P/C OI:N/A \(No Chain OI\)", "#475569"),
+    # labels that did not exist in the original report, in the original palette
+    (r"NO ML FORECAST|UNTRACKED \([0-9]+d\)", "#475569"),
+    (r"MOVE-SIZE EDGE", "#15803d"),
+    (r"\[MARKET CLOSED\]|ML Move: N/A", "#475569"),
+    (r"Hold: [0-9.]+d", "#1d4ed8"),
+    (r"MOVE-SIZE \(UNTESTED\)|NO PROVEN EDGE|Earnings Date Unknown|\[Earnings Unknown\]", "#b45309"),
 ])
+
+
+# ML Tools line: each tool is good / moderate / bad; volatility keeps purple, quotes and fair value keep teal. First in the list so the whole tool gets one color;
+# the original rules below are unchanged.
+_ML_TOOL = r"(?:Odds|EV|Edge|Stock Buyers): [^|\[]*"
+_COLOR_RULES[:0] = [(_ML_TOOL + r"\[GOOD\]", "#15803d"), (_ML_TOOL + r"\[MODERATE\]", "#b45309"), (_ML_TOOL + r"\[BAD\]", "#b91c1c"),
+                    (r"ML Move: [0-9.]+% vs Market [0-9.]+%", "#6d28d9"), (r"Quote Age: [0-9]+[smhd]", "#0f766e"),          # purple = volatility, teal = quote and fair value, as in the original
+                    (r"\[FAIR VALUE\]", "#0f766e"), (r"\[GOOD\]", "#15803d"), (r"\[MODERATE\]", "#b45309"), (r"\[BAD\]", "#b91c1c")]
 
 
 def _v5_float(val: Any, default: float = 0.0) -> float:
