@@ -7,7 +7,6 @@ One self-contained file. Needs only your Alpaca keys (environment or .env in thi
     python ml_v10.py --download        download every day since START for every ticker, repair gaps and list the days per ticker (stop any time, it continues)
     python ml_v10.py --compare-bars    test 5-minute against 15-minute history on the same days and say which is better (changes nothing)
     python ml_v10.py --check-dates     ask every data source for a past date and show what really comes back (about a minute)
-    python ml_v10.py --news-history    download past Google News headlines by date, newest first (hours; stop any time, it continues)
     python ml_v10.py --history         show how many days of your own saved scanner data you have, metric by metric
     python ml_v10.py --record    save today's live-only metrics (open interest, depth, real spreads, Greeks) for future training
 
@@ -18,11 +17,9 @@ PART B, contract model, 2024 to today. New in ML 10: it learns how much to trust
 Tickers with under 300 trading days of history are UNTRACKED: not trained on and not forecast.
 Every accuracy figure comes from later dates the model had not seen.
 """
-import hashlib, html, json, math, os, pickle, random, re, sys, threading, time, warnings
-import xml.etree.ElementTree as ET_XML
+import hashlib, json, math, os, pickle, random, re, sys, threading, time, warnings
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
-from email.utils import parsedate_to_datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -60,9 +57,6 @@ FIRST_TEST = 500
 TEST_BLOCK = 252
 RETEST_DAYS = 7
 MIN_SAVED_DAYS = 120         # these metrics are tested only after this many trading days
-GOOGLE_DAYS = 14             # one Google News request covers this many days (Google returns at most about 100 items)
-GOOGLE_WAIT = 3.0            # seconds between Google requests (Google publishes no limit, so the right speed is found by trying); it slows down further by itself when Google says "too many"
-GOOGLE_PAUSES = (10, 20, 40, 60, 60, 60)      # minutes to wait after a 429 before trying again; after the last one it stops for the day
 SPREAD = 0.06
 FEES = 1.30
 CHEAPEST = 0.20
@@ -1069,12 +1063,11 @@ def odds(p, t):
 
 
 # ================================================================ your own saved scanner history
-SAVED = {"g_press": "Google News sentiment, by date", "g_press_n": "Google News articles, by date", "g_social": "Reddit/StockTwits via Google, by date", "g_social_n": "Reddit/StockTwits via Google, items",
-         "exp_pc_oi": "P/C open interest, expired contracts", "exp_oi": "Open interest, expired contracts",
+SAVED = {"exp_pc_oi": "P/C open interest, expired contracts", "exp_oi": "Open interest, expired contracts",
          "pc_oi": "P/C open interest", "oi_total": "Open interest", "oi_near": "Share of OI within 21 days", "oi_change": "Change in open interest", "vol_oi": "Volume / OI",
          "vco": "VCO confirmed share", "spread": "Option bid/ask spread", "depth": "Option depth", "depth_tilt": "Bid vs ask depth", "quote_age": "Quote age",
          "social": "Reddit + StockTwits sentiment", "social_n": "Reddit + StockTwits posts", "press": "Yahoo, Google, Bing, Seeking Alpha sentiment", "press_n": "Yahoo, Google, Bing, Seeking Alpha articles"}
-GROUPS = {"Google News by date": ("g_",), "expired-contract open interest": ("exp_",), "your saved scanner files": ("",)}
+GROUPS = {"expired-contract open interest": ("exp_",), "your saved scanner files": ("",)}
 SESSIONS = ("premarket", "buy_at_open", "after_orb", "intraday", "curb", "after_hours")
 SOCIAL, PRESS = ("StockTwits", "Reddit"), ("Yahoo", "Google", "Bing", "Seeking")
 
@@ -1235,149 +1228,6 @@ class Named:
 ETFS = set("SPY QQQ IWM DIA GLD SLV TLT HYG XLF XLE XLK XLV SMH SOXX SOXL SOXS TQQQ SQQQ KRE EEM FXI DRAM SCHD IBIT KWEB VOO SPYM".split())
 
 
-class Slow(RuntimeError):
-    """Google asked us to stop for now."""
-    wait = 0                                                          # seconds Google asked for, if it said
-
-
-def google(query, start, end):
-    """[(time in New York, headline, publisher)] published from start up to end. Google's RSS search takes dates: after:2024-01-01 before:2024-01-15"""
-    q = f"{query} after:{start - timedelta(days=1):%Y-%m-%d} before:{end + timedelta(days=1):%Y-%m-%d}"
-    r = None
-    for i in range(3):
-        try:
-            r = requests.get("https://news.google.com/rss/search", params={"q": q, "hl": "en-US", "gl": "US", "ceid": "US:en"}, headers={"User-Agent": "Mozilla/5.0"}, timeout=20)
-            break
-        except requests.RequestException:
-            time.sleep(2 ** i)
-    if r is None:
-        raise Slow("no connection to news.google.com")
-    if r.status_code != 200:
-        e = Slow(f"HTTP {r.status_code}")
-        after = str((getattr(r, "headers", None) or {}).get("Retry-After") or "")
-        e.wait = int(after) if after.isdigit() else 0
-        raise e
-    try:
-        root = ET_XML.fromstring(r.content)
-    except ET_XML.ParseError:
-        raise Slow("a page that is not a news feed")
-    out = []
-    for it in root.iter("item"):
-        title, pub = html.unescape(it.findtext("title") or "").strip(), (it.findtext("source") or "").strip()
-        if pub and title.endswith(" - " + pub):
-            title = title[:-len(pub) - 3].strip()
-        try:
-            t = pd.Timestamp(parsedate_to_datetime(it.findtext("pubDate") or "")).tz_convert("America/New_York").tz_localize(None)
-        except (TypeError, ValueError):
-            continue
-        if title and start <= t < end:                              # Google's own date filter is loose; the item's time decides
-            out.append((t, title, pub))
-    return out
-
-
-def google_queries(sym):
-    """The same searches the scanner makes."""
-    return {"press": f"{sym} {'ETF' if sym in ETFS else 'stock'}", "social": f"{sym} (site:reddit.com OR site:stocktwits.com OR reddit OR wallstreetbets OR stocktwits)"}
-
-
-def google_history(full):
-    """Fills cache/ml9/google_<ticker>.pkl, newest dates first. full=False only refreshes the current window."""
-    score = make_scorer()
-    if score is None:
-        print("  Google News skipped: run  pip install vaderSentiment")
-        return
-    STORE9.mkdir(parents=True, exist_ok=True)
-    now = pd.Timestamp(datetime.now(ET).replace(tzinfo=None))
-    starts = list(pd.date_range(START, now, freq=f"{GOOGLE_DAYS}D"))[::-1]
-    if not full:
-        starts = starts[:1 + ((now - starts[0]).days < 3)]           # early in a window, finish the one before it too
-    files = {s: STORE9 / f"google_{s}.pkl" for s in TICKERS}
-    if not full:
-        files = {s: f for s, f in files.items() if f.exists()}
-        if not files:
-            return
-    store = {s: load(f, {"items": {}, "done": {}}) for s, f in files.items()}
-    speed = STORE9 / "speed_google.pkl"                              # the speed Google last accepted, remembered between runs
-    gap = max(GOOGLE_WAIT, load(speed, GOOGLE_WAIT))
-    jobs = [(a, s, kind) for a in starts for s in files for kind in ("press", "social") if store[s]["done"].get((kind, a), a) < min(a + timedelta(days=GOOGLE_DAYS + 1), now - timedelta(hours=3))]
-    if full:
-        print(f"Google News, {START} to today: {len(jobs):,} requests left, about {len(jobs) * (gap + 0.5) / 3600:.1f} hours. Press Ctrl+C to stop; run it again to continue.", flush=True)
-    last, k, fine = time.time(), 0, 0
-
-    def ask(*q):
-        nonlocal gap, fine
-        for pause in (*GOOGLE_PAUSES, None):
-            try:
-                got = google(*q)
-                fine += 1
-                if fine % 300 == 0:
-                    gap = max(GOOGLE_WAIT, gap * 0.8)                 # a long quiet stretch: carefully a little faster
-                    save(gap, speed)
-                return got
-            except Slow as e:
-                if not full or pause is None:
-                    raise
-                gap, fine = min(gap * 1.5, 20), 0
-                save(gap, speed)
-                rest = max(pause * 60, e.wait)
-                print(f"  Google said: too many requests ({e}). Waiting {rest / 60:.0f} minutes, then continuing by itself, slower ({gap:.0f}s apart). Everything so far is saved.", flush=True)
-                time.sleep(rest)
-    try:
-        for k, (a, s, kind) in enumerate(jobs, 1):
-            for t, title, pub in ask(google_queries(s)[kind], a, a + timedelta(days=GOOGLE_DAYS)):
-                if about(s, title, "Google", pub):
-                    store[s]["items"].setdefault((kind, title.lower()), (t, round(score(title), 3)))
-            store[s]["done"][(kind, a)] = now                        # everything up to this moment is known
-            save(store[s], files[s])
-            if time.time() - last > 60:
-                last = time.time()
-                print(f"  {k:,} of {len(jobs):,}, now at {a:%Y-%m-%d}", flush=True)
-            time.sleep(gap)
-    except Slow as e:
-        print(f"  Google stopped answering ({e}) after {k - 1:,} requests. What was downloaded is saved. Run the same command again tomorrow: it continues where it stopped.")
-    except KeyboardInterrupt:
-        print("  Stopped. What was downloaded is saved; run the same command to continue.")
-        if not full:
-            raise
-    else:
-        if full:
-            print("  Google News history is complete.")
-
-
-def by_day(t):
-    """The trading day an item counts for: after 4 PM or at a weekend means the next weekday."""
-    t = pd.DatetimeIndex(t)
-    d = t.normalize() + pd.to_timedelta((t.hour >= 16).astype(int), unit="D")
-    return d + pd.to_timedelta(np.select([d.dayofweek == 5, d.dayofweek == 6], [2, 1], 0), unit="D")
-
-
-def google_panel():
-    """day, ticker -> sentiment and number of items over two trading days. Days never downloaded stay empty, not zero."""
-    grid, out = pd.bdate_range(START, datetime.now(ET).strftime("%Y-%m-%d")), []
-    for f in STORE9.glob("google_*.pkl"):
-        g = load(f, None)
-        if not g:
-            continue
-        P = pd.DataFrame(index=grid)
-        for kind in ("press", "social"):
-            known = np.zeros(len(grid), bool)
-            for (k, a), upto in g["done"].items():
-                if k == kind:
-                    known |= (grid >= a) & (grid < a + timedelta(days=GOOGLE_DAYS)) & (grid <= upto)
-            rows = [v for (k, _), v in g["items"].items() if k == kind]
-            n = tot = pd.Series(0.0, index=grid)
-            if rows:
-                day = by_day([r[0] for r in rows])
-                v = pd.Series([r[1] for r in rows], index=day).groupby(level=0).agg(["size", "sum"]).reindex(grid, fill_value=0.0)
-                n, tot = v["size"].astype(float), v["sum"]
-            n, tot = n.rolling(2, min_periods=1).sum(), tot.rolling(2, min_periods=1).sum()
-            P[f"g_{kind}"], P[f"g_{kind}_n"] = (tot / (n + 2)).where(known), np.log1p(n).where(known)
-        P = P.dropna(how="all")
-        P.index = pd.MultiIndex.from_product([P.index, [f.stem[7:]]], names=["date", "sym"])
-        out.append(P)
-    return pd.concat(out) if out else None
-
-
 def expired_oi():
     """Last open interest of contracts that have expired, per ticker and expiration. Alpaca keeps one number per contract, its last."""
     f = STORE9 / "expired_oi.pkl"
@@ -1435,7 +1285,7 @@ def oi_panel(have):
 
 def dated_history(oi=None):
     """Saved scanner files plus everything that could be downloaded by date."""
-    parts = [p for p in (saved_history(), google_panel(), oi_panel(load(STORE9 / "expired_oi.pkl", {}) if oi is None else oi)) if p is not None and len(p)]
+    parts = [p for p in (saved_history(), oi_panel(load(STORE9 / "expired_oi.pkl", {}) if oi is None else oi)) if p is not None and len(p)]
     if not parts:
         return saved_history()
     H = pd.concat(parts, axis=0)
@@ -1496,8 +1346,6 @@ def check_dates():
     lo = f"{now + timedelta(days=7):%Y-%m-%d}"
     show("Open interest, listed contracts", lambda: ([c.get("open_interest_date") for c in get("/v2/options/contracts", {"underlying_symbols": "SPY", "status": "active", "expiration_date_gte": lo, "limit": 1000, "start": A, "end": B, "date": A}, base=trading).get("option_contracts") or []], "sent start, end and date"))
     show("Option snapshot (Greeks, IV, quote age)", lambda: ([(s.get("latestQuote") or {}).get("t") for s in (get("/v1beta1/options/snapshots/SPY", {"feed": "opra", "limit": 100, "expiration_date_gte": lo, "start": A, "end": B, "date": A}).get("snapshots") or {}).values()], "sent start, end and date"))
-    show("Google News", lambda: ([i[0] for i in google("NVDA stock", a, b)], ""))
-    show("Reddit/StockTwits through Google", lambda: ([i[0] for i in google(google_queries("NVDA")["social"], a, b)], ""))
     ua = {"User-Agent": "Mozilla/5.0"}
     try:                                                              # the same browser-style client the scanner uses for these sites
         from curl_cffi import requests as browser
@@ -1543,7 +1391,7 @@ def check_dates():
 def show_history(H):
     print(f"\n=== HISTORY BY DATE AND FROM YOUR SAVED FILES (each metric needs {MIN_SAVED_DAYS} trading days before it can be tested) ===")
     if H.empty:
-        print("  Nothing found yet. Run  python ml_v10.py --news-history  once, and  python ml_v10.py --record  every trading day.")
+        print("  Nothing found yet. Every trading day, run  python scanner_v10.py --news  and  python ml_v10.py --record")
         return
     days = H.index.get_level_values("date")
     print(f"  {days.min():%Y-%m-%d} to {days.max():%Y-%m-%d}, {H.index.get_level_values('sym').nunique()} tickers")
@@ -1651,7 +1499,6 @@ def part_a(retest):
     fresh = old and not retest and OOF_FILE.exists() and time.time() - old["tested_at"] < RETEST_DAYS * 86400 and old["features"] == fe and old.get("bars", 15) == HISTORY_BARS
     t = old if fresh else test_stock(X, fe)
     report_stock(t)
-    google_history(False)
     extra = try_saved(X, dated_history(expired_oi()))
     m = fit_stock(X, fe)
     live = X[X.date == X.date.max()].copy()
@@ -2334,7 +2181,7 @@ REPORT = [("Delta / Gamma / Theta / Vega / Rho", ["delta", "gamma_move", "theta_
           ("VADER news sentiment (Alpaca/Benzinga)", ["s_vader1", "s_vader5", "m_vader"]), ("Synthetic VIX, trend regime", ["s_vix", "s_trend_eff"]), ("Bitcoin and Ethereum", ["s_btc1", "s_btc5", "s_btc_vol", "s_eth5"]), ("Splits", ["s_since_split"]), ("Stock bid/ask, every day since 2019", ["s_q_spread", "s_q_tilt"]),
           ("All 24 of the old model's inputs", ["s_macd", "s_ema9_21", "s_bb_width", "s_atr_pct", "s_sma10", "s_hi20", "s_rs_spy5", "s_vol_chg", "s_vol_z20"])]
 NO_HISTORY = "daily open interest, P/C OI, Vol/OI, VCO, option bid/ask depth, real option spread and quote age for a past date, penny tick; Global Stock v3 (your account gets a 403). " \
-             "Google News, expired-contract open interest and your own saved files are tested separately in Part A. To see what your account can return: python ml_v10.py --check-dates"
+             "Expired-contract open interest and your own saved files are tested separately in Part A. To see what your account can return: python ml_v10.py --check-dates"
 
 
 def coverage(t, fe):
@@ -2400,7 +2247,7 @@ def main(argv=None):
     if "--history" in argv:
         return show_history(dated_history())
     if "--news-history" in argv:
-        return google_history(True)
+        return print("Not needed any more. Sentiment comes from your scanner, the way it always did: run  python scanner_v10.py --news  every trading morning.\nML 10 reads those saved files, and it already learns from Alpaca's own dated news since 2019.")
     if HISTORY_BARS not in (5, 15):
         raise SystemExit("HISTORY_BARS must be 5 or 15.")
     load_env()
