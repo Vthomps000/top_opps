@@ -5641,7 +5641,8 @@ if __name__ == "__main__":
         pass
 
     # Persist non-overwriting interval snapshot for downstream intraday/next-session continuity
-    if scan_tickers and stats_by_ticker:
+    _new_news = (collect_news or "--news" in sys.argv) and vader_df is not None and not vader_df.empty
+    if scan_tickers and (stats_by_ticker or _new_news):              # fresh news is kept even when no contract passed
         _fl_interval_lbl = _resolve_session_interval_label(now_est, rt_mode)
         _fl_snap_path = _build_session_pickle_path(now_est, rt_mode, cache_dir="cache")
         try:
@@ -5662,8 +5663,11 @@ if __name__ == "__main__":
                     "macro_hist": macro_hist,
                 }, _sfh)
             print(f"[FAST LIVE V5] Saved non-overwriting {_fl_interval_lbl} snapshot -> {_fl_snap_path}")
-        except Exception:
-            pass
+            if _new_news:
+                _by = vader_df["media_source"].value_counts()
+                print(f"[NEWS] Saved {len(vader_df)} items for {vader_df['ticker'].nunique()} tickers: " + ", ".join(f"{k} {v}" for k, v in _by.items()))
+        except Exception as _e:
+            print(f"[NEWS] WARNING: this scan was NOT saved ({type(_e).__name__}: {_e})")
 
     # 5. Print Exact Clean Console Banner, Option 1 Fidelity/Schwab Ticket & Copy-Paste Watchlist JSON
     print(format_console_banner(now_est, rt_mode, telemetry, tickets_csv, pdf_out, top60_df, vader_df, filter_note) + "\n")
